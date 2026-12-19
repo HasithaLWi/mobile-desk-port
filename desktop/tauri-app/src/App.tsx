@@ -10,6 +10,13 @@ interface NotificationEntry {
   actions: string[];
 }
 
+interface AdbDevice {
+  serial: string;
+  state: string;
+  model: string | null;
+  transport_id: string | null;
+}
+
 interface BridgeSnapshot {
   listening: boolean;
   control_port: number;
@@ -70,8 +77,12 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<BridgeSnapshot>(FALLBACK_SNAPSHOT);
   const [injectInput, setInjectInput] = useState(true);
   const [syncClipboard, setSyncClipboard] = useState(true);
+  const [virtualDisplay, setVirtualDisplay] = useState(false);
+  const [adbDevices, setAdbDevices] = useState<AdbDevice[]>([]);
+  const [adbHostPort, setAdbHostPort] = useState("192.168.1.42:37099");
+  const [adbPairCode, setAdbPairCode] = useState("");
   const [statusMessage, setStatusMessage] = useState<string>(
-    "Ready. Start listener to accept Android pairing, or launch native wgpu viewport.",
+    "Ready. Start listener for Plane 1, or connect ADB for Plane 2 mirroring & UHID gaming.",
   );
 
   async function refreshSnapshot() {
@@ -115,8 +126,51 @@ export default function App() {
       return;
     }
     try {
-      const msg = await invoke<string>("launch_native_viewport", { virtualDisplay: false });
+      const msg = await invoke<string>("launch_native_viewport", {
+        virtualDisplay,
+        width: virtualDisplay ? 1280 : 540,
+        height: virtualDisplay ? 720 : 1170,
+        maxFps: 120,
+      });
       setStatusMessage(msg);
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleRefreshAdb() {
+    if (!isTauriRuntime()) {
+      setStatusMessage("Browser preview mode — run inside Tauri to query ADB devices.");
+      return;
+    }
+    try {
+      const devices = await invoke<AdbDevice[]>("list_adb_devices");
+      setAdbDevices(devices);
+      setStatusMessage(`Found ${devices.length} ADB device(s).`);
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handlePairAdb() {
+    if (!isTauriRuntime()) return;
+    try {
+      const out = await invoke<string>("pair_adb_wireless", {
+        hostPort: adbHostPort,
+        code: adbPairCode,
+      });
+      setStatusMessage(out.trim() || "ADB wireless pairing succeeded.");
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleConnectAdb() {
+    if (!isTauriRuntime()) return;
+    try {
+      const out = await invoke<string>("connect_adb_wireless", { hostPort: adbHostPort });
+      setStatusMessage(out.trim() || "ADB wireless connect requested.");
+      await handleRefreshAdb();
     } catch (err) {
       setStatusMessage(String(err));
     }
@@ -154,7 +208,7 @@ export default function App() {
 
       <section className="grid">
         <article className="card">
-          <h2>Zero-Trust Pairing & Session</h2>
+          <h2>Plane 1: Pairing & Session</h2>
           <p className="meta">
             Mutual ECDSA P-256 auth + directional AES-256-GCM UDP datagrams with replay guard.
           </p>
@@ -227,25 +281,50 @@ export default function App() {
         </article>
 
         <article className="card">
-          <h2>Native wgpu Mirror & Peripherals</h2>
+          <h2>Plane 2: ADB, Virtual Display & wgpu</h2>
           <p className="meta">
-            Dual-surface architecture: Tauri manages UI & profiles while Rust renders NV12 frames
-            directly on GPU with UHID game input.
+            Uses `scrcpy-server` 3.x (UID 2000) for zero-prompt mirroring, desktop mode, and UHID
+            gaming input rendered directly on GPU.
           </p>
           <div className="kv">
             <span>Active Keymap</span>
             <strong>{snapshot.active_keymap}</strong>
           </div>
           <div className="kv">
-            <span>Video / Audio Frames</span>
-            <strong>
-              {snapshot.video_frames_received} / {snapshot.audio_frames_received}
-            </strong>
+            <span>ADB Devices Detected</span>
+            <strong>{adbDevices.length}</strong>
           </div>
-          <div className="kv">
-            <span>Virtual Cam / Mic</span>
-            <strong>DirectShow / Virtual-Audio-Driver</strong>
+          <input
+            className="input"
+            value={adbHostPort}
+            onChange={(e) => setAdbHostPort(e.target.value)}
+            placeholder="Wireless ADB ip:port"
+          />
+          <input
+            className="input"
+            value={adbPairCode}
+            onChange={(e) => setAdbPairCode(e.target.value)}
+            placeholder="6-digit Wireless Pairing Code"
+          />
+          <div className="row">
+            <button className="btn btn-secondary btn-small" onClick={handleRefreshAdb}>
+              Scan ADB
+            </button>
+            <button className="btn btn-secondary btn-small" onClick={handlePairAdb}>
+              Pair Wi-Fi
+            </button>
+            <button className="btn btn-secondary btn-small" onClick={handleConnectAdb}>
+              Connect
+            </button>
           </div>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={virtualDisplay}
+              onChange={(e) => setVirtualDisplay(e.target.checked)}
+            />
+            Launch as Virtual Display (1280×720 Desktop Mode)
+          </label>
           <div className="row">
             <button className="btn" onClick={handleLaunchViewport}>
               Launch Native wgpu Viewport

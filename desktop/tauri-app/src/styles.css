@@ -163,6 +163,16 @@ body {
   font-size: 0.76rem;
 }
 
+.input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.85);
+  color: #e2e8f0;
+  font-size: 0.83rem;
+}
+
 .row {
   display: flex;
   gap: 10px;

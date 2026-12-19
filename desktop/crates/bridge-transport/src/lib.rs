@@ -1,3 +1,4 @@
+pub mod adb;
 pub mod discovery;
 
 use std::net::SocketAddr;

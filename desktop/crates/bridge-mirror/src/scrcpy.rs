@@ -1,0 +1,257 @@
+//! `scrcpy 3.x` binary control message encoders (big-endian), standard USB HID report descriptors
+//! for `/dev/uhid`, and Annex-B H.264/HEVC NALU framing utilities.
+
+/// `scrcpy` `enum sc_control_msg_type` numeric identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScrcpyMsgType {
+    InjectKeycode = 0,
+    InjectText = 1,
+    InjectTouchEvent = 2,
+    InjectScrollEvent = 3,
+    GetClipboard = 8,
+    SetClipboard = 9,
+    UhidCreate = 12,
+    UhidInput = 13,
+    UhidDestroy = 14,
+}
+
+/// Standard USB HID boot keyboard report descriptor (8-byte report: modifiers, reserved, 6 keys).
+pub const HID_KEYBOARD_REPORT_DESC: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x06, // Usage (Keyboard)
+    0xA1, 0x01, // Collection (Application)
+    0x05, 0x07, //   Usage Page (Keyboard/Keypad)
+    0x19, 0xE0, //   Usage Minimum (Left Control)
+    0x29, 0xE7, //   Usage Maximum (Right GUI)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x01, //   Logical Maximum (1)
+    0x75, 0x01, //   Report Size (1)
+    0x95, 0x08, //   Report Count (8)
+    0x81, 0x02, //   Input (Data, Variable, Absolute)
+    0x95, 0x01, //   Report Count (1)
+    0x75, 0x08, //   Report Size (8)
+    0x81, 0x01, //   Input (Constant)
+    0x95, 0x06, //   Report Count (6)
+    0x75, 0x08, //   Report Size (8)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x65, //   Logical Maximum (101)
+    0x05, 0x07, //   Usage Page (Keyboard/Keypad)
+    0x19, 0x00, //   Usage Minimum (0)
+    0x29, 0x65, //   Usage Maximum (101)
+    0x81, 0x00, //   Input (Data, Array)
+    0xC0, // End Collection
+];
+
+/// Standard USB HID 3-button relative mouse + wheel report descriptor (4-byte report).
+pub const HID_MOUSE_REPORT_DESC: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x02, // Usage (Mouse)
+    0xA1, 0x01, // Collection (Application)
+    0x09, 0x01, //   Usage (Pointer)
+    0xA1, 0x00, //   Collection (Physical)
+    0x05, 0x09, //     Usage Page (Button)
+    0x19, 0x01, //     Usage Minimum (1)
+    0x29, 0x03, //     Usage Maximum (3)
+    0x15, 0x00, //     Logical Minimum (0)
+    0x25, 0x01, //     Logical Maximum (1)
+    0x95, 0x03, //     Report Count (3)
+    0x75, 0x01, //     Report Size (1)
+    0x81, 0x02, //     Input (Data, Variable, Absolute)
+    0x95, 0x01, //     Report Count (1)
+    0x75, 0x05, //     Report Size (5)
+    0x81, 0x01, //     Input (Constant)
+    0x05, 0x01, //     Usage Page (Generic Desktop)
+    0x09, 0x30, //     Usage (X)
+    0x09, 0x31, //     Usage (Y)
+    0x09, 0x38, //     Usage (Wheel)
+    0x15, 0x81, //     Logical Minimum (-127)
+    0x25, 0x7F, //     Logical Maximum (127)
+    0x75, 0x08, //     Report Size (8)
+    0x95, 0x03, //     Report Count (3)
+    0x81, 0x06, //     Input (Data, Variable, Relative)
+    0xC0, //   End Collection
+    0xC0, // End Collection
+];
+
+/// Encodes `SC_CONTROL_MSG_TYPE_UHID_CREATE` (type 12, big-endian) matching `scrcpy 3.x`.
+pub fn encode_uhid_create(
+    id: u16,
+    vendor_id: u16,
+    product_id: u16,
+    name: &str,
+    report_desc: &[u8],
+) -> Vec<u8> {
+    let name_bytes = name.as_bytes();
+    let name_len = name_bytes.len().min(u8::MAX as usize);
+    let mut out = Vec::with_capacity(1 + 2 + 2 + 2 + 1 + name_len + 2 + report_desc.len());
+    out.push(ScrcpyMsgType::UhidCreate as u8);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&vendor_id.to_be_bytes());
+    out.extend_from_slice(&product_id.to_be_bytes());
+    out.push(name_len as u8);
+    out.extend_from_slice(&name_bytes[..name_len]);
+    out.extend_from_slice(&(report_desc.len() as u16).to_be_bytes());
+    out.extend_from_slice(report_desc);
+    out
+}
+
+/// Encodes `SC_CONTROL_MSG_TYPE_UHID_INPUT` (type 13, big-endian).
+pub fn encode_uhid_input(id: u16, report_data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 2 + 2 + report_data.len());
+    out.push(ScrcpyMsgType::UhidInput as u8);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&(report_data.len() as u16).to_be_bytes());
+    out.extend_from_slice(report_data);
+    out
+}
+
+/// Encodes `SC_CONTROL_MSG_TYPE_UHID_DESTROY` (type 14, big-endian).
+pub fn encode_uhid_destroy(id: u16) -> [u8; 3] {
+    let id_be = id.to_be_bytes();
+    [ScrcpyMsgType::UhidDestroy as u8, id_be[0], id_be[1]]
+}
+
+/// Encodes `SC_CONTROL_MSG_TYPE_INJECT_KEYCODE` (type 0, big-endian).
+pub fn encode_inject_keycode(action: u8, keycode: i32, repeat: i32, metastate: i32) -> [u8; 14] {
+    let mut out = [0u8; 14];
+    out[0] = ScrcpyMsgType::InjectKeycode as u8;
+    out[1] = action;
+    out[2..6].copy_from_slice(&keycode.to_be_bytes());
+    out[6..10].copy_from_slice(&repeat.to_be_bytes());
+    out[10..14].copy_from_slice(&metastate.to_be_bytes());
+    out
+}
+
+/// Encodes `SC_CONTROL_MSG_TYPE_INJECT_TOUCH_EVENT` (type 2, big-endian).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inject_touch_event(
+    action: u8,
+    pointer_id: u64,
+    x: i32,
+    y: i32,
+    screen_w: u16,
+    screen_h: u16,
+    pressure_u16: u16,
+    action_button: u32,
+    buttons: u32,
+) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0] = ScrcpyMsgType::InjectTouchEvent as u8;
+    out[1] = action;
+    out[2..10].copy_from_slice(&pointer_id.to_be_bytes());
+    out[10..14].copy_from_slice(&x.to_be_bytes());
+    out[14..18].copy_from_slice(&y.to_be_bytes());
+    out[18..20].copy_from_slice(&screen_w.to_be_bytes());
+    out[20..22].copy_from_slice(&screen_h.to_be_bytes());
+    out[22..24].copy_from_slice(&pressure_u16.to_be_bytes());
+    out[24..28].copy_from_slice(&action_button.to_be_bytes());
+    out[28..32].copy_from_slice(&buttons.to_be_bytes());
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NalUnit<'a> {
+    pub data: &'a [u8],
+    pub h264_type: u8,
+}
+
+impl<'a> NalUnit<'a> {
+    pub fn is_keyframe_or_param(&self) -> bool {
+        matches!(self.h264_type, 5 | 7 | 8)
+    }
+}
+
+/// Splits an Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes) into individual NAL units.
+pub fn parse_annex_b_nalus(stream: &[u8]) -> Vec<NalUnit<'_>> {
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + 3 <= stream.len() {
+        if i + 4 <= stream.len()
+            && stream[i] == 0
+            && stream[i + 1] == 0
+            && stream[i + 2] == 0
+            && stream[i + 3] == 1
+        {
+            starts.push((i, i + 4));
+            i += 4;
+        } else if stream[i] == 0 && stream[i + 1] == 0 && stream[i + 2] == 1 {
+            starts.push((i, i + 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut nalus = Vec::with_capacity(starts.len());
+    for (idx, &(_, payload_start)) in starts.iter().enumerate() {
+        let end = starts
+            .get(idx + 1)
+            .map(|&(next_start, _)| next_start)
+            .unwrap_or(stream.len());
+        if payload_start < end {
+            let data = &stream[payload_start..end];
+            let h264_type = data[0] & 0x1F;
+            nalus.push(NalUnit { data, h264_type });
+        }
+    }
+    nalus
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uhid_create_input_destroy_match_big_endian_wire_format() {
+        let create = encode_uhid_create(1, 0x18D1, 0x4EE1, "db-kbd", HID_KEYBOARD_REPORT_DESC);
+        assert_eq!(create[0], 12);
+        assert_eq!(&create[1..3], &1u16.to_be_bytes());
+        assert_eq!(&create[3..5], &0x18D1u16.to_be_bytes());
+        assert_eq!(&create[5..7], &0x4EE1u16.to_be_bytes());
+        assert_eq!(create[7], 6);
+        assert_eq!(&create[8..14], b"db-kbd");
+        assert_eq!(
+            &create[14..16],
+            &(HID_KEYBOARD_REPORT_DESC.len() as u16).to_be_bytes()
+        );
+        assert_eq!(&create[16..], HID_KEYBOARD_REPORT_DESC);
+
+        let report = [0u8, 0, 0x04, 0, 0, 0, 0, 0]; // 'a' key down
+        let input = encode_uhid_input(1, &report);
+        assert_eq!(input[0], 13);
+        assert_eq!(&input[1..3], &1u16.to_be_bytes());
+        assert_eq!(&input[3..5], &8u16.to_be_bytes());
+        assert_eq!(&input[5..], &report);
+
+        assert_eq!(encode_uhid_destroy(1), [14, 0, 1]);
+    }
+
+    #[test]
+    fn touch_and_keycode_encoders_produce_fixed_frames() {
+        let key = encode_inject_keycode(0, 66, 0, 0);
+        assert_eq!(key[0], 0);
+        assert_eq!(&key[2..6], &66i32.to_be_bytes());
+
+        let touch = encode_inject_touch_event(0, 1, 500, 900, 1080, 2400, 0xFFFF, 1, 1);
+        assert_eq!(touch.len(), 32);
+        assert_eq!(touch[0], 2);
+        assert_eq!(&touch[10..14], &500i32.to_be_bytes());
+        assert_eq!(&touch[18..20], &1080u16.to_be_bytes());
+    }
+
+    #[test]
+    fn splits_annex_b_h264_sps_pps_idr_nalus() {
+        let stream = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1F, // SPS (type 7)
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, // PPS (type 8)
+            0x00, 0x00, 0x01, 0x65, 0x88, 0x84, // IDR (type 5)
+        ];
+        let nalus = parse_annex_b_nalus(&stream);
+        assert_eq!(nalus.len(), 3);
+        assert_eq!(nalus[0].h264_type, 7);
+        assert_eq!(nalus[1].h264_type, 8);
+        assert_eq!(nalus[2].h264_type, 5);
+        assert!(nalus.iter().all(|n| n.is_keyframe_or_param()));
+    }
+}

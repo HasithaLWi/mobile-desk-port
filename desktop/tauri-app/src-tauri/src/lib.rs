@@ -7,8 +7,9 @@ use std::{
 };
 
 use bridge_daemon::{BridgeDaemon, BridgeSnapshot, DaemonConfig};
-use bridge_mirror::ViewportConfig;
+use bridge_mirror::{KeymapProfile, ViewportConfig};
 use bridge_protocol::pb::NotificationAction;
+use bridge_transport::adb::{AdbDevice, AdbManager};
 use tauri::State;
 use tokio::sync::RwLock;
 
@@ -81,15 +82,59 @@ async fn send_notification_action(
 }
 
 #[tauri::command]
-async fn launch_native_viewport(virtual_display: bool) -> Result<String, String> {
+async fn list_adb_devices() -> Result<Vec<AdbDevice>, String> {
+    let adb = AdbManager::discover().map_err(|e| e.to_string())?;
+    adb.list_devices().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pair_adb_wireless(host_port: String, code: String) -> Result<String, String> {
+    let adb = AdbManager::discover().map_err(|e| e.to_string())?;
+    adb.pair_wireless(host_port.trim(), code.trim())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn connect_adb_wireless(host_port: String) -> Result<String, String> {
+    let adb = AdbManager::discover().map_err(|e| e.to_string())?;
+    adb.connect_wireless(host_port.trim())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_default_keymap() -> Result<KeymapProfile, String> {
+    Ok(KeymapProfile::default())
+}
+
+#[tauri::command]
+async fn launch_native_viewport(
+    virtual_display: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    max_fps: Option<u32>,
+) -> Result<String, String> {
     let mut cfg = ViewportConfig::default();
     cfg.virtual_display = virtual_display;
+    if let Some(w) = width {
+        cfg.width = w;
+    }
+    if let Some(h) = height {
+        cfg.height = h;
+    }
+    if let Some(fps) = max_fps {
+        cfg.max_fps = fps;
+    }
+    let label = if virtual_display {
+        "virtual display"
+    } else {
+        "mirror"
+    };
     std::thread::spawn(move || {
         if let Err(err) = bridge_mirror::viewport::native::run_native_viewport_window(cfg) {
             eprintln!("Native viewport error: {err}");
         }
     });
-    Ok("Launched native wgpu viewport window.".to_string())
+    Ok(format!("Launched native wgpu {label} viewport window."))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -104,6 +149,10 @@ pub fn run() {
             get_bridge_snapshot,
             start_daemon_session,
             send_notification_action,
+            list_adb_devices,
+            pair_adb_wireless,
+            connect_adb_wireless,
+            get_default_keymap,
             launch_native_viewport
         ])
         .run(tauri::generate_context!())
