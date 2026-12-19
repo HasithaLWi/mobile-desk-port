@@ -24,3 +24,10 @@ dependencies {
 tasks.test {
     useJUnitPlatform()
 }
+
+tasks.register<JavaExec>("runHarness") {
+    group = "verification"
+    description = "Runs the JVM DeskBridge client simulator against the Rust bridge-daemon."
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("dev.deskbridge.protocol.HarnessMainKt")
+}

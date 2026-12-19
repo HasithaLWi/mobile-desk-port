@@ -7,8 +7,8 @@ pub mod pb {
 }
 
 pub use crypto::{
-    derive_keys_from_shared, transcript_hash, CryptoError, DeviceIdentity, EphemeralExchange,
-    UdpCipherSession,
+    constant_time_eq, derive_keys_from_shared, random_nonce_32, sha256_digest, transcript_hash,
+    CryptoError, DeviceIdentity, EphemeralExchange, SessionRole, UdpCipherSession,
 };
 pub use envelope::{
     Channel, EnvelopeHeader, Frame, ProtocolError, ENVELOPE_HEADER_LEN, ENVELOPE_MAGIC,

@@ -60,7 +60,13 @@ pub mod native {
 
     /// Launches the dedicated low-latency native viewport window outside WebView2.
     pub fn run_native_viewport_window(config: ViewportConfig) -> Result<(), String> {
-        let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+        let mut builder = EventLoop::builder();
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_any_thread(true);
+        }
+        let event_loop = builder.build().map_err(|e| e.to_string())?;
         let mut app = ViewportApp {
             config,
             window: None,

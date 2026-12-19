@@ -8,6 +8,9 @@ license.workspace = true
 bridge-mirror = { path = "../bridge-mirror" }
 bridge-protocol = { path = "../bridge-protocol" }
 bridge-transport = { path = "../bridge-transport" }
+bridge-win-native = { path = "../bridge-win-native" }
 bytes.workspace = true
 serde.workspace = true
+serde_json = "1.0"
+sha2.workspace = true
 tokio.workspace = true

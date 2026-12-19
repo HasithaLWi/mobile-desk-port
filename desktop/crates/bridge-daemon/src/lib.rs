@@ -1,36 +1,71 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    fs::{self, File},
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use bridge_mirror::KeymapProfile;
 use bridge_protocol::{
-    pb::control_envelope::Body, Channel, DeviceIdentity, Frame, InputPacket,
+    pb::{
+        control_command::Payload as CmdPayload, control_envelope::Body, ClipboardSync,
+        ControlCommand, FileTransferAck, FileTransferComplete, NotificationAction,
+    },
+    Channel, DeviceIdentity, Frame, InputPacket,
 };
 use bridge_transport::{
     accept_pairing, bind_control_listener, bind_udp_channel, decode_control, encode_control,
-    read_frame, write_frame, ConnectionKind, DEFAULT_CONTROL_PORT, DEFAULT_UDP_PORT,
+    read_frame, write_frame, ConnectionKind, DEFAULT_CONTROL_PORT, DEFAULT_UDP_PORT, UDP_AAD,
 };
+use bridge_win_native::{default_clipboard_port, default_input_injector};
 use bytes::BytesMut;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, RwLock};
+
+const MAX_NOTIFICATIONS: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
+    pub bind_ip: String,
     pub host_device_id: String,
     pub host_name: String,
     pub control_port: u16,
     pub udp_port: u16,
     pub pairing_token: String,
+    pub print_ready: bool,
+    pub inject_input: bool,
+    pub sync_clipboard: bool,
+    pub receive_dir: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            bind_ip: "127.0.0.1".into(),
             host_device_id: "win-deskbridge-host".into(),
             host_name: "Windows Desktop".into(),
             control_port: DEFAULT_CONTROL_PORT,
             udp_port: DEFAULT_UDP_PORT,
             pairing_token: "842910".into(),
+            print_ready: false,
+            inject_input: false,
+            sync_clipboard: false,
+            receive_dir: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationEntry {
+    pub notification_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub posted_at_ms: i64,
+    pub actions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -39,12 +74,121 @@ pub struct BridgeSnapshot {
     pub control_port: u16,
     pub udp_port: u16,
     pub pairing_token: String,
+    pub inject_input: bool,
+    pub sync_clipboard: bool,
     pub connected_device: Option<String>,
     pub connection_kind: Option<ConnectionKind>,
     pub sas_code: Option<String>,
+    pub pings_answered: u64,
     pub udp_packets_received: u64,
+    pub udp_packets_rejected: u64,
+    pub input_injection_errors: u64,
+    pub video_frames_received: u64,
+    pub audio_frames_received: u64,
+    pub clipboard_events_received: u64,
+    pub last_clipboard_preview: Option<String>,
+    pub files_verified: u64,
+    pub file_bytes_received: u64,
+    pub last_saved_file: Option<String>,
+    pub notifications: Vec<NotificationEntry>,
     pub last_input_summary: Option<String>,
     pub active_keymap: String,
+}
+
+struct ActiveFileTransfer {
+    transfer_id: String,
+    expected_size: u64,
+    expected_sha256: Vec<u8>,
+    received_bytes: u64,
+    hasher: Sha256,
+    part_path: Option<PathBuf>,
+    final_path: Option<PathBuf>,
+    file: Option<File>,
+}
+
+impl ActiveFileTransfer {
+    fn new(
+        transfer_id: String,
+        file_name: &str,
+        expected_size: u64,
+        expected_sha256: Vec<u8>,
+        receive_dir: Option<&Path>,
+    ) -> Result<Self, std::io::Error> {
+        let (part_path, final_path, file) = if let Some(dir) = receive_dir {
+            fs::create_dir_all(dir)?;
+            let safe_name = sanitize_file_name(file_name);
+            let final_path = dir.join(&safe_name);
+            let part_path = dir.join(format!("{safe_name}.part"));
+            let file = File::create(&part_path)?;
+            (Some(part_path), Some(final_path), Some(file))
+        } else {
+            (None, None, None)
+        };
+
+        Ok(Self {
+            transfer_id,
+            expected_size,
+            expected_sha256,
+            received_bytes: 0,
+            hasher: Sha256::new(),
+            part_path,
+            final_path,
+            file,
+        })
+    }
+
+    fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), std::io::Error> {
+        if let Some(ref mut f) = self.file {
+            f.write_all(chunk)?;
+        }
+        self.hasher.update(chunk);
+        self.received_bytes += chunk.len() as u64;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(bool, Vec<u8>, Option<PathBuf>), std::io::Error> {
+        if let Some(mut f) = self.file.take() {
+            f.flush()?;
+        }
+        let digest = self.hasher.finalize().to_vec();
+        let verified = self.received_bytes == self.expected_size && digest == self.expected_sha256;
+
+        let saved_path = match (self.part_path.take(), self.final_path.take()) {
+            (Some(part), Some(dest)) if verified => {
+                if dest.exists() {
+                    let _ = fs::remove_file(&dest);
+                }
+                fs::rename(&part, &dest)?;
+                Some(dest)
+            }
+            (Some(part), _) => {
+                let _ = fs::remove_file(&part);
+                None
+            }
+            _ => None,
+        };
+
+        Ok((verified, digest, saved_path))
+    }
+}
+
+/// Strips directory components and unsafe characters to prevent path traversal writes.
+pub fn sanitize_file_name(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    let leaf = normalized.rsplit('/').next().unwrap_or("");
+    let cleaned: String = leaf
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "received_file.bin".into()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 pub struct BridgeDaemon {
@@ -52,16 +196,21 @@ pub struct BridgeDaemon {
     identity: Arc<DeviceIdentity>,
     snapshot: Arc<RwLock<BridgeSnapshot>>,
     keymap: Arc<RwLock<KeymapProfile>>,
+    action_tx: mpsc::UnboundedSender<NotificationAction>,
+    action_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<NotificationAction>>>,
 }
 
 impl BridgeDaemon {
     pub fn new(config: DaemonConfig) -> Self {
         let keymap = KeymapProfile::default();
+        let (action_tx, action_rx) = mpsc::unbounded_channel();
         let snapshot = BridgeSnapshot {
             listening: false,
             control_port: config.control_port,
             udp_port: config.udp_port,
             pairing_token: config.pairing_token.clone(),
+            inject_input: config.inject_input,
+            sync_clipboard: config.sync_clipboard,
             active_keymap: keymap.name.clone(),
             ..Default::default()
         };
@@ -70,6 +219,8 @@ impl BridgeDaemon {
             identity: Arc::new(DeviceIdentity::generate()),
             snapshot: Arc::new(RwLock::new(snapshot)),
             keymap: Arc::new(RwLock::new(keymap)),
+            action_tx,
+            action_rx: tokio::sync::Mutex::new(Some(action_rx)),
         }
     }
 
@@ -81,17 +232,41 @@ impl BridgeDaemon {
         self.keymap.read().await.clone()
     }
 
-    pub async fn serve_single_session(&self) -> Result<(), bridge_transport::TransportError> {
-        let tcp_addr: SocketAddr = ([127, 0, 0, 1], self.config.control_port).into();
-        let udp_addr: SocketAddr = ([127, 0, 0, 1], self.config.udp_port).into();
+    pub fn send_notification_action(&self, action: NotificationAction) -> Result<(), String> {
+        self.action_tx
+            .send(action)
+            .map_err(|_| "active session not listening for notification actions".into())
+    }
+
+    pub async fn serve_single_session(
+        &self,
+    ) -> Result<BridgeSnapshot, bridge_transport::TransportError> {
+        let tcp_addr: SocketAddr = format!("{}:{}", self.config.bind_ip, self.config.control_port)
+            .parse()
+            .expect("valid bind TCP address");
+        let udp_addr: SocketAddr = format!("{}:{}", self.config.bind_ip, self.config.udp_port)
+            .parse()
+            .expect("valid bind UDP address");
 
         let listener = bind_control_listener(tcp_addr).await?;
         let udp_socket = bind_udp_channel(udp_addr).await?;
+        let bound_control_port = listener.local_addr()?.port();
+        let bound_udp_port = udp_socket.local_addr()?.port();
         {
             let mut snap = self.snapshot.write().await;
             snap.listening = true;
-            snap.control_port = listener.local_addr()?.port();
-            snap.udp_port = udp_socket.local_addr()?.port();
+            snap.control_port = bound_control_port;
+            snap.udp_port = bound_udp_port;
+        }
+
+        if self.config.print_ready {
+            let ready = serde_json::json!({
+                "control_port": bound_control_port,
+                "udp_port": bound_udp_port,
+                "pairing_token": self.config.pairing_token,
+            });
+            println!("READY {ready}");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
 
         let (mut stream, _) = listener.accept().await?;
@@ -111,9 +286,18 @@ impl BridgeDaemon {
             snap.sas_code = Some(session.sas_code.clone());
         }
 
-        let mut tcp_buf = BytesMut::with_capacity(4096);
-        let mut udp_buf = [0u8; 2048];
+        let mut injector = default_input_injector(self.config.inject_input);
+        let clipboard = default_clipboard_port(self.config.sync_clipboard);
+        let mut last_clip_seq = clipboard.sequence_number();
+        let mut last_written_clip: Option<String> = None;
+        let mut clip_tick = tokio::time::interval(Duration::from_millis(400));
+        let mut action_rx = self.action_rx.lock().await.take();
+
+        let mut tcp_buf = BytesMut::with_capacity(64 * 1024);
+        let mut udp_buf = [0u8; 4096];
         let mut seq = 10u32;
+        let mut clip_out_seq = 1u64;
+        let mut active_transfer: Option<ActiveFileTransfer> = None;
 
         loop {
             tokio::select! {
@@ -123,48 +307,197 @@ impl BridgeDaemon {
                         Err(bridge_transport::TransportError::Closed) => break,
                         Err(e) => return Err(e),
                     };
-                    if frame.header.channel == Channel::Control {
-                        let env = decode_control(&frame)?;
-                        if let Some(Body::Command(cmd)) = env.body {
-                            if let Some(bridge_protocol::pb::control_command::Payload::PingTimestampUs(ts)) = cmd.payload {
-                                seq += 1;
-                                let pong = bridge_protocol::pb::ControlCommand {
-                                    payload: Some(bridge_protocol::pb::control_command::Payload::PongTimestampUs(ts)),
-                                };
-                                let reply = encode_control(seq, Body::Command(pong))?;
-                                write_frame(&mut stream, &reply).await?;
+                    match frame.header.channel {
+                        Channel::Control => {
+                            let env = decode_control(&frame)?;
+                            match env.body {
+                                Some(Body::Command(cmd)) => {
+                                    if let Some(CmdPayload::PingTimestampUs(ts)) = cmd.payload {
+                                        seq += 1;
+                                        let pong = ControlCommand {
+                                            payload: Some(CmdPayload::PongTimestampUs(ts)),
+                                        };
+                                        write_frame(&mut stream, &encode_control(seq, Body::Command(pong))?).await?;
+                                        self.snapshot.write().await.pings_answered += 1;
+                                    }
+                                }
+                                Some(Body::Clipboard(clip)) => {
+                                    let preview = String::from_utf8_lossy(&clip.data)
+                                        .chars()
+                                        .take(120)
+                                        .collect::<String>();
+                                    if self.config.sync_clipboard && clip.mime_type.starts_with("text/") {
+                                        let text = String::from_utf8_lossy(&clip.data).into_owned();
+                                        if clipboard.write_text(&text).is_ok() {
+                                            last_clip_seq = clipboard.sequence_number();
+                                            last_written_clip = Some(text);
+                                        }
+                                    }
+                                    let mut snap = self.snapshot.write().await;
+                                    snap.clipboard_events_received += 1;
+                                    snap.last_clipboard_preview = Some(preview);
+                                }
+                                Some(Body::Notification(ev)) => {
+                                    let mut snap = self.snapshot.write().await;
+                                    snap.notifications.retain(|n| n.notification_id != ev.notification_id);
+                                    if !ev.dismissed {
+                                        snap.notifications.insert(
+                                            0,
+                                            NotificationEntry {
+                                                notification_id: ev.notification_id,
+                                                app_name: ev.app_name,
+                                                title: ev.title,
+                                                body: ev.body,
+                                                posted_at_ms: ev.posted_at_ms,
+                                                actions: ev.actions,
+                                            },
+                                        );
+                                        snap.notifications.truncate(MAX_NOTIFICATIONS);
+                                    }
+                                }
+                                Some(Body::FileOffer(offer)) => {
+                                    let transfer_id = offer.transfer_id.clone();
+                                    let init = ActiveFileTransfer::new(
+                                        transfer_id.clone(),
+                                        &offer.file_name,
+                                        offer.file_size,
+                                        offer.sha256,
+                                        self.config.receive_dir.as_deref(),
+                                    );
+                                    seq += 1;
+                                    let ack = match init {
+                                        Ok(transfer) => {
+                                            active_transfer = Some(transfer);
+                                            FileTransferAck {
+                                                transfer_id,
+                                                accepted: true,
+                                                resume_offset: 0,
+                                                reason: "ok".into(),
+                                            }
+                                        }
+                                        Err(err) => FileTransferAck {
+                                            transfer_id,
+                                            accepted: false,
+                                            resume_offset: 0,
+                                            reason: err.to_string(),
+                                        },
+                                    };
+                                    write_frame(&mut stream, &encode_control(seq, Body::FileAck(ack))?).await?;
+                                }
+                                _ => {}
                             }
                         }
+                        Channel::Data => {
+                            if let Some(ref mut transfer) = active_transfer {
+                                transfer.write_chunk(&frame.payload)?;
+                                self.snapshot.write().await.file_bytes_received += frame.payload.len() as u64;
+
+                                if transfer.received_bytes >= transfer.expected_size {
+                                    let transfer = active_transfer.take().unwrap();
+                                    let tid = transfer.transfer_id.clone();
+                                    let recv_bytes = transfer.received_bytes;
+                                    let (verified, digest, saved_path) = transfer.finish()?;
+                                    {
+                                        let mut snap = self.snapshot.write().await;
+                                        if verified {
+                                            snap.files_verified += 1;
+                                        }
+                                        snap.last_saved_file = saved_path
+                                            .as_ref()
+                                            .map(|p| p.display().to_string());
+                                    }
+                                    seq += 1;
+                                    let complete = FileTransferComplete {
+                                        transfer_id: tid,
+                                        verified,
+                                        bytes_received: recv_bytes,
+                                        sha256: digest,
+                                    };
+                                    write_frame(&mut stream, &encode_control(seq, Body::FileComplete(complete))?).await?;
+                                }
+                            }
+                        }
+                        Channel::Video => {
+                            self.snapshot.write().await.video_frames_received += 1;
+                        }
+                        Channel::Audio => {
+                            self.snapshot.write().await.audio_frames_received += 1;
+                        }
+                        _ => {}
                     }
                 }
                 res = udp_socket.recv_from(&mut udp_buf) => {
                     let (len, _) = res?;
-                    if let Ok(plain) = session.udp_cipher.open(b"deskbridge-udp", &udp_buf[..len]) {
-                        let mut view = BytesMut::from(plain.as_slice());
-                        if let Ok(Some(Frame { header, payload })) = Frame::try_decode(&mut view) {
-                            if header.channel == Channel::Input && payload.len() == 24 {
-                                if let Ok(pkt) = InputPacket::decode(&payload) {
-                                    let mut snap = self.snapshot.write().await;
-                                    snap.udp_packets_received += 1;
-                                    snap.last_input_summary = Some(format!(
-                                        "{:?} x={:.2} y={:.2} btn={}",
-                                        pkt.kind, pkt.x, pkt.y, pkt.buttons
-                                    ));
+                    match session.udp_cipher.open(UDP_AAD, &udp_buf[..len]) {
+                        Ok(plain) => {
+                            let mut view = BytesMut::from(plain.as_slice());
+                            if let Ok(Some(Frame { header, payload })) = Frame::try_decode(&mut view) {
+                                if matches!(header.channel, Channel::Input | Channel::Sensors)
+                                    && payload.len() == 24
+                                {
+                                    if let Ok(pkt) = InputPacket::decode(&payload) {
+                                        let inject_err = if header.channel == Channel::Input {
+                                            injector.inject(&pkt).is_err()
+                                        } else {
+                                            false
+                                        };
+                                        let mut snap = self.snapshot.write().await;
+                                        snap.udp_packets_received += 1;
+                                        if inject_err {
+                                            snap.input_injection_errors += 1;
+                                        }
+                                        snap.last_input_summary = Some(format!(
+                                            "{:?} x={:.2} y={:.2} btn={}",
+                                            pkt.kind, pkt.x, pkt.y, pkt.buttons
+                                        ));
+                                    }
                                 }
+                            }
+                        }
+                        Err(_) => {
+                            self.snapshot.write().await.udp_packets_rejected += 1;
+                        }
+                    }
+                }
+                _ = clip_tick.tick(), if self.config.sync_clipboard => {
+                    let cur_seq = clipboard.sequence_number();
+                    if cur_seq != last_clip_seq {
+                        last_clip_seq = cur_seq;
+                        if let Ok(Some(text)) = clipboard.read_text() {
+                            if last_written_clip.as_deref() != Some(text.as_str()) {
+                                seq += 1;
+                                clip_out_seq += 1;
+                                let sync = ClipboardSync {
+                                    mime_type: "text/plain".into(),
+                                    data: text.into_bytes(),
+                                    sequence: clip_out_seq,
+                                    source_device_id: self.config.host_device_id.clone(),
+                                };
+                                write_frame(&mut stream, &encode_control(seq, Body::Clipboard(sync))?).await?;
                             }
                         }
                     }
                 }
+                Some(action) = async {
+                    match action_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    seq += 1;
+                    write_frame(&mut stream, &encode_control(seq, Body::NotificationAction(action))?).await?;
+                }
             }
         }
 
-        Ok(())
+        Ok(self.snapshot().await)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bridge_protocol::sha256_digest;
 
     #[tokio::test]
     async fn daemon_initializes_snapshot_and_keymap() {
@@ -172,5 +505,44 @@ mod tests {
         let snap = daemon.snapshot().await;
         assert_eq!(snap.control_port, DEFAULT_CONTROL_PORT);
         assert_eq!(snap.active_keymap, "Default Touch + Keyboard");
+    }
+
+    #[test]
+    fn sanitize_file_name_blocks_traversal() {
+        assert_eq!(sanitize_file_name("../../evil.exe"), "evil.exe");
+        assert_eq!(sanitize_file_name(r"C:\Windows\System32\cmd.exe"), "cmd.exe");
+        assert_eq!(sanitize_file_name(".."), "received_file.bin");
+        assert_eq!(sanitize_file_name(""), "received_file.bin");
+        assert_eq!(sanitize_file_name("photo:1?.png"), "photo_1_.png");
+    }
+
+    #[test]
+    fn disk_file_transfer_writes_and_verifies_sha256() {
+        let dir = std::env::temp_dir().join(format!(
+            "deskbridge-test-{}",
+            std::process::id()
+        ));
+        let payload = b"phase-2-disk-transfer-check".to_vec();
+        let digest = sha256_digest(&payload).to_vec();
+
+        let mut transfer = ActiveFileTransfer::new(
+            "t1".into(),
+            "../nested/sample.txt",
+            payload.len() as u64,
+            digest.clone(),
+            Some(&dir),
+        )
+        .unwrap();
+        transfer.write_chunk(&payload[..10]).unwrap();
+        transfer.write_chunk(&payload[10..]).unwrap();
+        let (verified, out_digest, saved) = transfer.finish().unwrap();
+
+        assert!(verified);
+        assert_eq!(out_digest, digest);
+        let saved_path = saved.expect("saved path");
+        assert_eq!(saved_path.file_name().unwrap(), "sample.txt");
+        assert_eq!(fs::read(&saved_path).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

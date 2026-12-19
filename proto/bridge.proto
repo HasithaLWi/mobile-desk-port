@@ -47,11 +47,17 @@ message PairChallenge {
   DeviceHello host_hello = 1;
   string sas_code = 2;      // 6-digit Short Authentication String derived from transcript
   bytes challenge_nonce = 3;
+  bytes host_signature = 4; // Host ECDSA P-256 signature over transcript hash
 }
 
 message PairConfirm {
-  bytes signature = 1;      // ECDSA signature over transcript hash
+  bytes signature = 1;      // Client ECDSA P-256 signature over transcript hash
   bool accepted = 2;
+}
+
+message PairResult {
+  bool paired = 1;
+  string reason = 2;
 }
 
 enum StreamKind {
@@ -124,6 +130,13 @@ message FileTransferAck {
   string reason = 4;
 }
 
+message FileTransferComplete {
+  string transfer_id = 1;
+  bool verified = 2;
+  uint64 bytes_received = 3;
+  bytes sha256 = 4;
+}
+
 message BiometricAuthRequest {
   string request_id = 1;
   string action_label = 2;
@@ -151,5 +164,7 @@ message ControlEnvelope {
     FileTransferAck file_ack = 10;
     BiometricAuthRequest auth_request = 11;
     BiometricAuthResponse auth_response = 12;
+    FileTransferComplete file_complete = 13;
+    PairResult pair_result = 14;
   }
 }

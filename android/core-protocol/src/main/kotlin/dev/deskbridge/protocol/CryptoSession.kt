@@ -21,8 +21,14 @@ import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-private val HKDF_INFO_UDP_KEY = "deskbridge-v1-udp-aes256gcm".toByteArray(Charsets.UTF_8)
+private val HKDF_INFO_UDP_H2C = "deskbridge-v1-udp-h2c".toByteArray(Charsets.UTF_8)
+private val HKDF_INFO_UDP_C2H = "deskbridge-v1-udp-c2h".toByteArray(Charsets.UTF_8)
 private val HKDF_INFO_SAS = "deskbridge-v1-sas-6digit".toByteArray(Charsets.UTF_8)
+
+enum class SessionRole {
+    HOST,
+    CLIENT,
+}
 
 class DeviceIdentity(private val keyPair: KeyPair) {
     fun publicKeySpkiDer(): ByteArray = keyPair.public.encoded
@@ -65,13 +71,17 @@ class EphemeralExchange {
 
     fun publicBytes(): ByteArray = sec1Uncompressed.copyOf()
 
-    fun deriveSession(peerSec1Uncompressed: ByteArray, salt: ByteArray): Pair<UdpCipherSession, String> {
+    fun deriveSession(
+        peerSec1Uncompressed: ByteArray,
+        salt: ByteArray,
+        role: SessionRole,
+    ): Pair<UdpCipherSession, String> {
         val peerPub = decodeUncompressedPoint(peerSec1Uncompressed)
         val agreement = KeyAgreement.getInstance("ECDH")
         agreement.init(keyPair.private)
         agreement.doPhase(peerPub, true)
         val sharedSecret = agreement.generateSecret()
-        return deriveKeysFromShared(sharedSecret, salt)
+        return deriveKeysFromShared(sharedSecret, salt, role)
     }
 
     companion object {
@@ -108,13 +118,22 @@ class EphemeralExchange {
     }
 }
 
-fun deriveKeysFromShared(sharedSecret: ByteArray, salt: ByteArray): Pair<UdpCipherSession, String> {
+fun deriveKeysFromShared(
+    sharedSecret: ByteArray,
+    salt: ByteArray,
+    role: SessionRole,
+): Pair<UdpCipherSession, String> {
     val prk = hkdfExtract(salt, sharedSecret)
-    val udpKey = hkdfExpand(prk, HKDF_INFO_UDP_KEY, 32)
+    val h2cKey = hkdfExpand(prk, HKDF_INFO_UDP_H2C, 32)
+    val c2hKey = hkdfExpand(prk, HKDF_INFO_UDP_C2H, 32)
     val sasBytes = hkdfExpand(prk, HKDF_INFO_SAS, 4)
     val numeric = ByteBuffer.wrap(sasBytes).order(ByteOrder.BIG_ENDIAN).int.toUInt() % 1_000_000u
     val sas = numeric.toString().padStart(6, '0')
-    return UdpCipherSession(udpKey) to sas
+    val (sendKey, recvKey) = when (role) {
+        SessionRole.HOST -> h2cKey to c2hKey
+        SessionRole.CLIENT -> c2hKey to h2cKey
+    }
+    return UdpCipherSession(sendKey, recvKey) to sas
 }
 
 fun transcriptHash(parts: List<ByteArray>): ByteArray {
@@ -128,6 +147,8 @@ fun transcriptHash(parts: List<ByteArray>): ByteArray {
     }
     return md.digest()
 }
+
+fun sha256Digest(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
 
 private fun hkdfExtract(salt: ByteArray, ikm: ByteArray): ByteArray {
     val mac = Mac.getInstance("HmacSHA256")
@@ -158,16 +179,17 @@ private fun hkdfExpand(prk: ByteArray, info: ByteArray, outLen: Int): ByteArray 
 }
 
 /**
- * AES-256-GCM UDP datagram cipher matching Rust `UdpCipherSession` byte-for-byte.
+ * Directional AES-256-GCM UDP datagram cipher matching Rust `UdpCipherSession` byte-for-byte.
  */
-class UdpCipherSession(key: ByteArray) {
-    private val keySpec = SecretKeySpec(key, "AES")
+class UdpCipherSession(sendKey: ByteArray, recvKey: ByteArray) {
+    private val sendKeySpec = SecretKeySpec(sendKey, "AES")
+    private val recvKeySpec = SecretKeySpec(recvKey, "AES")
     private var sendSeq: ULong = 0u
     private var recvHighestSeq: ULong = 0u
     private var recvWindowMask: ULong = 0u
 
     init {
-        require(key.size == 32) { "AES-256 key must be 32 bytes" }
+        require(sendKey.size == 32 && recvKey.size == 32) { "AES-256 keys must be 32 bytes" }
     }
 
     @Synchronized
@@ -175,7 +197,7 @@ class UdpCipherSession(key: ByteArray) {
         sendSeq += 1u
         val seq = sendSeq
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, keySpec, GCMParameterSpec(128, seqToNonce(seq)))
+        cipher.init(Cipher.ENCRYPT_MODE, sendKeySpec, GCMParameterSpec(128, seqToNonce(seq)))
         cipher.updateAAD(aad)
         val ciphertext = cipher.doFinal(plaintext)
         val seqBytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(seq.toLong()).array()
@@ -190,7 +212,7 @@ class UdpCipherSession(key: ByteArray) {
         checkReplay(seq)
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, keySpec, GCMParameterSpec(128, seqToNonce(seq)))
+        cipher.init(Cipher.DECRYPT_MODE, recvKeySpec, GCMParameterSpec(128, seqToNonce(seq)))
         cipher.updateAAD(aad)
         val plaintext = cipher.doFinal(datagram, 8, datagram.size - 8)
         acceptSeq(seq)

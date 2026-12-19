@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "desktop/crates/bridge-protocol",
     "desktop/crates/bridge-transport",
+    "desktop/crates/bridge-win-native",
     "desktop/crates/bridge-mirror",
     "desktop/crates/bridge-daemon",
 ]

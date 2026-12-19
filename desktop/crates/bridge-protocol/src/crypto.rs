@@ -9,12 +9,19 @@ use p256::{
     pkcs8::{DecodePublicKey, EncodePublicKey},
     PublicKey,
 };
-use rand::rngs::OsRng;
+use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-const HKDF_INFO_UDP_KEY: &[u8] = b"deskbridge-v1-udp-aes256gcm";
+const HKDF_INFO_UDP_H2C: &[u8] = b"deskbridge-v1-udp-h2c";
+const HKDF_INFO_UDP_C2H: &[u8] = b"deskbridge-v1-udp-c2h";
 const HKDF_INFO_SAS: &[u8] = b"deskbridge-v1-sas-6digit";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRole {
+    Host,
+    Client,
+}
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -67,6 +74,25 @@ impl DeviceIdentity {
     }
 }
 
+/// Generates a fresh 32-byte random pairing challenge nonce.
+pub fn random_nonce_32() -> [u8; 32] {
+    let mut nonce = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce);
+    nonce
+}
+
+/// Constant-time equality check for pairing tokens and digests.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Ephemeral P-256 ECDH state used during pairing/session establishment.
 pub struct EphemeralExchange {
     secret: EphemeralSecret,
@@ -87,17 +113,18 @@ impl EphemeralExchange {
         &self.public_sec1
     }
 
-    /// Completes ECDH and derives both a 32-byte AES-256-GCM key and a 6-digit SAS verification string.
+    /// Completes ECDH and derives directional AES-256-GCM keys and a 6-digit SAS code.
     pub fn derive_session(
         self,
         peer_ephemeral_sec1: &[u8],
         salt: &[u8],
+        role: SessionRole,
     ) -> Result<(UdpCipherSession, String), CryptoError> {
         let peer_pub = PublicKey::from_sec1_bytes(peer_ephemeral_sec1)
             .map_err(|_| CryptoError::InvalidPublicKey)?;
         let shared = self.secret.diffie_hellman(&peer_pub);
         let raw_bytes: &[u8] = shared.raw_secret_bytes().as_ref();
-        derive_keys_from_shared(raw_bytes, salt)
+        derive_keys_from_shared(raw_bytes, salt, role)
     }
 }
 
@@ -110,10 +137,14 @@ impl Default for EphemeralExchange {
 pub fn derive_keys_from_shared(
     shared_secret: &[u8],
     salt: &[u8],
+    role: SessionRole,
 ) -> Result<(UdpCipherSession, String), CryptoError> {
     let hk = Hkdf::<Sha256>::new(Some(salt), shared_secret);
-    let mut key = [0u8; 32];
-    hk.expand(HKDF_INFO_UDP_KEY, &mut key)
+    let mut h2c_key = [0u8; 32];
+    hk.expand(HKDF_INFO_UDP_H2C, &mut h2c_key)
+        .map_err(|_| CryptoError::AeadFailed)?;
+    let mut c2h_key = [0u8; 32];
+    hk.expand(HKDF_INFO_UDP_C2H, &mut c2h_key)
         .map_err(|_| CryptoError::AeadFailed)?;
 
     let mut sas_bytes = [0u8; 4];
@@ -122,25 +153,33 @@ pub fn derive_keys_from_shared(
     let numeric = u32::from_be_bytes(sas_bytes) % 1_000_000;
     let sas = format!("{numeric:06}");
 
-    Ok((UdpCipherSession::new(key), sas))
+    let (send_key, recv_key) = match role {
+        SessionRole::Host => (h2c_key, c2h_key),
+        SessionRole::Client => (c2h_key, h2c_key),
+    };
+    Ok((UdpCipherSession::new_directional(send_key, recv_key), sas))
 }
 
-/// AES-256-GCM UDP datagram session with 64-bit monotonic sequence anti-replay protection.
+/// Directional AES-256-GCM UDP datagram session with 64-bit monotonic sequence anti-replay guard.
 ///
+/// Separate send/receive keys prevent reflection attacks between peers.
 /// Wire format: `[8-byte little-endian seq][ciphertext + 16-byte GCM tag]`
 /// 12-byte GCM nonce: `[4 zero bytes][8-byte little-endian seq]`
 pub struct UdpCipherSession {
-    cipher: Aes256Gcm,
+    send_cipher: Aes256Gcm,
+    recv_cipher: Aes256Gcm,
     send_seq: u64,
     recv_highest_seq: u64,
     recv_window_mask: u64,
 }
 
 impl UdpCipherSession {
-    pub fn new(key: [u8; 32]) -> Self {
-        let cipher = Aes256Gcm::new_from_slice(&key).expect("32-byte AES-256 key");
+    pub fn new_directional(send_key: [u8; 32], recv_key: [u8; 32]) -> Self {
+        let send_cipher = Aes256Gcm::new_from_slice(&send_key).expect("32-byte AES-256 key");
+        let recv_cipher = Aes256Gcm::new_from_slice(&recv_key).expect("32-byte AES-256 key");
         Self {
-            cipher,
+            send_cipher,
+            recv_cipher,
             send_seq: 0,
             recv_highest_seq: 0,
             recv_window_mask: 0,
@@ -153,7 +192,7 @@ impl UdpCipherSession {
         let nonce_bytes = seq_to_nonce(seq);
         let nonce = (&nonce_bytes).into();
         let ciphertext = self
-            .cipher
+            .send_cipher
             .encrypt(
                 nonce,
                 Payload {
@@ -185,7 +224,7 @@ impl UdpCipherSession {
         let nonce_bytes = seq_to_nonce(seq);
         let nonce = (&nonce_bytes).into();
         let plaintext = self
-            .cipher
+            .recv_cipher
             .decrypt(
                 nonce,
                 Payload {
@@ -250,12 +289,16 @@ pub fn transcript_hash(parts: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+pub fn sha256_digest(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn ecdh_sas_and_aead_replay_protection() {
+    fn ecdh_sas_and_directional_aead_replay_protection() {
         let host_id = DeviceIdentity::generate();
         let phone_id = DeviceIdentity::generate();
 
@@ -264,26 +307,45 @@ mod tests {
 
         let host_pub = host_eph.public_bytes().to_vec();
         let phone_pub = phone_eph.public_bytes().to_vec();
-        let salt = b"deskbridge-salt";
+        let salt = random_nonce_32();
 
-        let (mut host_sess, host_sas) = host_eph.derive_session(&phone_pub, salt).unwrap();
-        let (mut phone_sess, phone_sas) = phone_eph.derive_session(&host_pub, salt).unwrap();
+        let (mut host_sess, host_sas) = host_eph
+            .derive_session(&phone_pub, &salt, SessionRole::Host)
+            .unwrap();
+        let (mut phone_sess, phone_sas) = phone_eph
+            .derive_session(&host_pub, &salt, SessionRole::Client)
+            .unwrap();
         assert_eq!(host_sas, phone_sas);
         assert_eq!(host_sas.len(), 6);
 
-        let digest = transcript_hash(&[&host_pub, &phone_pub]);
+        let digest = transcript_hash(&[&phone_pub, &host_pub, &salt]);
         let sig = phone_id.sign(&digest);
         DeviceIdentity::verify_spki(&phone_id.public_key_spki_der(), &digest, &sig).unwrap();
         let host_sig = host_id.sign(&digest);
         DeviceIdentity::verify_spki(&host_id.public_key_spki_der(), &digest, &host_sig).unwrap();
 
-        let aad = b"ch:input";
+        let aad = b"deskbridge-udp";
         let sealed = phone_sess.seal(aad, b"dx=10,dy=-5").unwrap();
+        // Reflection back to sender must fail due to separate directional keys.
+        assert!(matches!(
+            phone_sess.open(aad, &sealed),
+            Err(CryptoError::AeadFailed)
+        ));
+
         let opened = host_sess.open(aad, &sealed).unwrap();
         assert_eq!(opened, b"dx=10,dy=-5");
 
-        // Replay must fail
-        let replay = host_sess.open(aad, &sealed);
-        assert!(matches!(replay, Err(CryptoError::ReplayDetected { .. })));
+        // Replay to host must fail.
+        assert!(matches!(
+            host_sess.open(aad, &sealed),
+            Err(CryptoError::ReplayDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn constant_time_eq_checks_length_and_bytes() {
+        assert!(constant_time_eq(b"123456", b"123456"));
+        assert!(!constant_time_eq(b"123456", b"123457"));
+        assert!(!constant_time_eq(b"123456", b"12345"));
     }
 }

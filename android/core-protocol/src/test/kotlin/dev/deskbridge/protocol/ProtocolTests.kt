@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
+import javax.crypto.AEADBadTagException
 
 class ProtocolTests {
     @Test
@@ -42,24 +43,31 @@ class ProtocolTests {
     }
 
     @Test
-    fun `p256 ecdh sas and aes256gcm replay guard`() {
+    fun `p256 ecdh sas and directional aes256gcm replay guard`() {
         val phoneId = DeviceIdentity.generate()
+        val hostId = DeviceIdentity.generate()
         val hostEph = EphemeralExchange()
         val phoneEph = EphemeralExchange()
-        val salt = "deskbridge-salt".toByteArray()
+        val salt = "deskbridge-salt-32bytes-test-000".toByteArray()
 
-        val (hostSession, hostSas) = hostEph.deriveSession(phoneEph.publicBytes(), salt)
-        val (phoneSession, phoneSas) = phoneEph.deriveSession(hostEph.publicBytes(), salt)
+        val (hostSession, hostSas) = hostEph.deriveSession(phoneEph.publicBytes(), salt, SessionRole.HOST)
+        val (phoneSession, phoneSas) = phoneEph.deriveSession(hostEph.publicBytes(), salt, SessionRole.CLIENT)
 
         assertEquals(hostSas, phoneSas)
         assertEquals(6, hostSas.length)
 
-        val digest = transcriptHash(listOf(hostEph.publicBytes(), phoneEph.publicBytes()))
-        val sig = phoneId.sign(digest)
-        assertTrue(DeviceIdentity.verifySpki(phoneId.publicKeySpkiDer(), digest, sig))
+        val digest = transcriptHash(listOf(phoneEph.publicBytes(), hostEph.publicBytes(), salt))
+        val phoneSig = phoneId.sign(digest)
+        val hostSig = hostId.sign(digest)
+        assertTrue(DeviceIdentity.verifySpki(phoneId.publicKeySpkiDer(), digest, phoneSig))
+        assertTrue(DeviceIdentity.verifySpki(hostId.publicKeySpkiDer(), digest, hostSig))
 
-        val aad = "ch:input".toByteArray()
+        val aad = "deskbridge-udp".toByteArray()
         val sealed = phoneSession.seal(aad, "dx=10,dy=-5".toByteArray())
+        // Reflection back to sender must fail due to separate directional keys.
+        assertThrows(AEADBadTagException::class.java) {
+            phoneSession.open(aad, sealed)
+        }
         val opened = hostSession.open(aad, sealed)
         assertArrayEquals("dx=10,dy=-5".toByteArray(), opened)
 
@@ -81,5 +89,12 @@ class ProtocolTests {
         val bytes = ControlEnvelope.ADAPTER.encode(env)
         val decoded = ControlEnvelope.ADAPTER.decode(bytes)
         assertEquals("android-test", decoded.hello?.device_id)
+    }
+
+    @Test
+    fun `static peer discovery returns configured host`() {
+        val disc = StaticPeerDiscovery(listOf(DiscoveredPeer("h1", "PC", "127.0.0.1", 47200, 47201)))
+        assertEquals(1, disc.discoverPeers().size)
+        assertEquals("_deskbridge._tcp.local.", MDNS_SERVICE_TYPE)
     }
 }
