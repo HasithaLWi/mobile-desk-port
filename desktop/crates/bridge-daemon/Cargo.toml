@@ -1,0 +1,13 @@
+[package]
+name = "bridge-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bridge-mirror = { path = "../bridge-mirror" }
+bridge-protocol = { path = "../bridge-protocol" }
+bridge-transport = { path = "../bridge-transport" }
+bytes.workspace = true
+serde.workspace = true
+tokio.workspace = true

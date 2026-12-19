@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "desktop/crates/bridge-protocol",
+    "desktop/crates/bridge-transport",
+    "desktop/crates/bridge-mirror",
+    "desktop/crates/bridge-daemon",
+]
+exclude = [
+    "desktop/tauri-app/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+bytes = "1.10"
+prost = "0.14"
+prost-build = "0.14"
+protoc-bin-vendored = "3.3"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["full"] }
+aes-gcm = "0.10"
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"

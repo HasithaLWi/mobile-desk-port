@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for DeskBridge main control hub",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

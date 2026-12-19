@@ -1,0 +1,23 @@
+# Build & dependency artifacts
+target/
+**/target/
+node_modules/
+**/node_modules/
+desktop/tauri-app/dist/
+desktop/tauri-app/src-tauri/gen/
+
+# Android / Gradle
+android/.gradle/
+android/**/build/
+android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# IDE & OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log

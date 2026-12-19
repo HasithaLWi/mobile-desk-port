@@ -1,0 +1,19 @@
+[package]
+name = "bridge-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes-gcm.workspace = true
+bytes.workspace = true
+hkdf.workspace = true
+p256.workspace = true
+prost.workspace = true
+rand.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true

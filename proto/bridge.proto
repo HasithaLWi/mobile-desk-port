@@ -1,0 +1,155 @@
+syntax = "proto3";
+
+package deskbridge.v1;
+
+option java_package = "dev.deskbridge.protocol.proto";
+option java_multiple_files = true;
+
+enum DevicePlatform {
+  DEVICE_PLATFORM_UNSPECIFIED = 0;
+  DEVICE_PLATFORM_ANDROID = 1;
+  DEVICE_PLATFORM_WINDOWS = 2;
+  DEVICE_PLATFORM_LINUX = 3;
+  DEVICE_PLATFORM_MACOS = 4;
+  DEVICE_PLATFORM_IOS = 5;
+}
+
+message Capabilities {
+  bool screen_mirror = 1;
+  bool virtual_display = 2;
+  bool uhid_input = 3;
+  bool webcam_stream = 4;
+  bool mic_stream = 5;
+  bool touchpad_source = 6;
+  bool clipboard_sync = 7;
+  bool file_transfer = 8;
+  bool notifications = 9;
+  bool sensors = 10;
+  bool biometric_auth = 11;
+}
+
+message DeviceHello {
+  string device_id = 1;
+  string device_name = 2;
+  DevicePlatform platform = 3;
+  uint32 protocol_version = 4;
+  bytes identity_pub_key_spki = 5; // P-256 ECDSA public key (X.509 SPKI DER)
+  bytes ephemeral_pub_key = 6;     // P-256 ECDH uncompressed point (65 bytes)
+  Capabilities capabilities = 7;
+}
+
+message PairRequest {
+  DeviceHello client_hello = 1;
+  string pairing_token = 2; // Scanned from QR / entered via PIN
+}
+
+message PairChallenge {
+  DeviceHello host_hello = 1;
+  string sas_code = 2;      // 6-digit Short Authentication String derived from transcript
+  bytes challenge_nonce = 3;
+}
+
+message PairConfirm {
+  bytes signature = 1;      // ECDSA signature over transcript hash
+  bool accepted = 2;
+}
+
+enum StreamKind {
+  STREAM_KIND_UNSPECIFIED = 0;
+  STREAM_KIND_SCREEN_MIRROR = 1;
+  STREAM_KIND_VIRTUAL_DISPLAY = 2;
+  STREAM_KIND_WEBCAM = 3;
+  STREAM_KIND_MICROPHONE = 4;
+  STREAM_KIND_SYSTEM_AUDIO = 5;
+  STREAM_KIND_TOUCHPAD = 6;
+  STREAM_KIND_SENSORS = 7;
+}
+
+message StreamConfig {
+  StreamKind kind = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 fps = 4;
+  uint32 bitrate_bps = 5;
+  string codec = 6; // e.g., "h264", "hevc", "opus"
+  bool camera_front = 7;
+}
+
+message ControlCommand {
+  oneof payload {
+    uint64 ping_timestamp_us = 1;
+    uint64 pong_timestamp_us = 2;
+    StreamConfig start_stream = 3;
+    StreamKind stop_stream = 4;
+    string switch_keymap_profile = 5;
+  }
+}
+
+message ClipboardSync {
+  string mime_type = 1;
+  bytes data = 2;
+  uint64 sequence = 3;
+  string source_device_id = 4;
+}
+
+message NotificationEvent {
+  string notification_id = 1;
+  string package_name = 2;
+  string app_name = 3;
+  string title = 4;
+  string body = 5;
+  int64 posted_at_ms = 6;
+  bool dismissed = 7;
+  repeated string actions = 8;
+}
+
+message NotificationAction {
+  string notification_id = 1;
+  string action_label = 2;
+  string reply_text = 3;
+}
+
+message FileTransferOffer {
+  string transfer_id = 1;
+  string file_name = 2;
+  uint64 file_size = 3;
+  string mime_type = 4;
+  bytes sha256 = 5;
+}
+
+message FileTransferAck {
+  string transfer_id = 1;
+  bool accepted = 2;
+  uint64 resume_offset = 3;
+  string reason = 4;
+}
+
+message BiometricAuthRequest {
+  string request_id = 1;
+  string action_label = 2;
+  bytes challenge = 3;
+}
+
+message BiometricAuthResponse {
+  string request_id = 1;
+  bool approved = 2;
+  bytes signature = 3;
+  string error_message = 4;
+}
+
+message ControlEnvelope {
+  oneof body {
+    DeviceHello hello = 1;
+    PairRequest pair_request = 2;
+    PairChallenge pair_challenge = 3;
+    PairConfirm pair_confirm = 4;
+    ControlCommand command = 5;
+    ClipboardSync clipboard = 6;
+    NotificationEvent notification = 7;
+    NotificationAction notification_action = 8;
+    FileTransferOffer file_offer = 9;
+    FileTransferAck file_ack = 10;
+    BiometricAuthRequest auth_request = 11;
+    BiometricAuthResponse auth_response = 12;
+  }
+}
