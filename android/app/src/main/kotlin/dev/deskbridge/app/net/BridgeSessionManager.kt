@@ -224,9 +224,10 @@ object BridgeSessionManager {
             for (payload in videoQueue) {
                 if (client !== active) break
                 val seq = videoSeq.getAndIncrement().toUInt()
-                runCatching {
+                try {
                     active.sendRawTcpFrame(Channel.VIDEO, 1, seq, payload)
-                }.onFailure { err ->
+                } catch (err: Throwable) {
+                    if (err is kotlinx.coroutines.CancellationException) throw err
                     handleRemoteDisconnect("Video send failed: ${err.message}")
                     break
                 }
@@ -237,9 +238,10 @@ object BridgeSessionManager {
             for (payload in audioQueue) {
                 if (client !== active) break
                 val seq = audioSeq.getAndIncrement().toUInt()
-                runCatching {
+                try {
                     active.sendRawTcpFrame(Channel.AUDIO, 2, seq, payload)
-                }.onFailure { err ->
+                } catch (err: Throwable) {
+                    if (err is kotlinx.coroutines.CancellationException) throw err
                     handleRemoteDisconnect("Audio send failed: ${err.message}")
                     break
                 }
@@ -307,7 +309,10 @@ object BridgeSessionManager {
                     break
                 }
                 if (idleMs >= 5_000L) {
-                    runCatching { active.sendPing() }.onFailure { err ->
+                    try {
+                        active.sendPing()
+                    } catch (err: Throwable) {
+                        if (err is kotlinx.coroutines.CancellationException) throw err
                         handleRemoteDisconnect("PC connection lost (${err.message})")
                         break
                     }
