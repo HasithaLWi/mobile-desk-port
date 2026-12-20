@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -256,10 +257,16 @@ private fun MobiDockApp(
                 FullscreenPrefs.save(context, next)
                 onSetLandscape(next.lockLandscape)
             },
+            onSetDesktopStream = { enabled ->
+                BridgeSessionManager.requestDesktopStream(enabled)
+            },
             onInputPacket = { pkt -> BridgeSessionManager.sendInput(pkt) },
             onTapKey = { vk -> BridgeSessionManager.tapKey(vk) },
             onTapChar = { ch -> BridgeSessionManager.tapChar(ch) },
             onExit = {
+                if (sessionState.desktopStreamActive) {
+                    BridgeSessionManager.requestDesktopStream(false)
+                }
                 fullscreenActive = false
                 onSetImmersive(false)
                 onSetLandscape(false)
@@ -771,7 +778,9 @@ private fun MobiDockApp(
             val controlCard: @Composable () -> Unit = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -780,12 +789,18 @@ private fun MobiDockApp(
                                 fullscreenActive = true
                                 onSetImmersive(true)
                                 onSetLandscape(fsConfig.lockLandscape)
+                                if (fsConfig.showDesktopScreen) {
+                                    BridgeSessionManager.requestDesktopStream(true)
+                                }
                             },
                         ) { Text("Fullscreen") }
                         listOf(
                             FullscreenPreset.FULL_TOUCHPAD,
                             FullscreenPreset.FULL_KEYBOARD,
                             FullscreenPreset.SPLIT_KB_TOUCHPAD,
+                            FullscreenPreset.DESKTOP_ONLY,
+                            FullscreenPreset.DESKTOP_TOUCHPAD,
+                            FullscreenPreset.DESKTOP_ALL,
                         ).forEach { preset ->
                             FilterChip(
                                 selected = fsConfig.preset == preset,
@@ -793,7 +808,7 @@ private fun MobiDockApp(
                                     fsConfig = FullscreenPrefs.applyPreset(fsConfig, preset)
                                     FullscreenPrefs.save(context, fsConfig)
                                 },
-                                label = { Text(preset.shortLabel) },
+                                label = { Text(preset.shortLabel, fontSize = 11.sp) },
                             )
                         }
                     }

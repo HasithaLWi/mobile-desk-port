@@ -15,8 +15,10 @@ import dev.deskbridge.protocol.Channel
 import dev.deskbridge.protocol.DeviceIdentity
 import dev.deskbridge.protocol.InputPacket
 import dev.deskbridge.protocol.InputPacketKind
+import dev.deskbridge.protocol.proto.ControlEnvelope
 import dev.deskbridge.protocol.proto.FileTransferAck
 import dev.deskbridge.protocol.proto.FileTransferComplete
+import dev.deskbridge.protocol.proto.StreamKind
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +51,7 @@ data class SessionUiState(
     val sasCode: String? = null,
     val screenShareActive: Boolean = false,
     val screenFramesSent: Int = 0,
+    val desktopStreamActive: Boolean = false,
     val webcamActive: Boolean = false,
     val webcamFramesSent: Int = 0,
     val cameraFront: Boolean = false,
@@ -93,6 +96,9 @@ object BridgeSessionManager {
     private var pendingFileAck: CompletableDeferred<FileTransferAck>? = null
     @Volatile
     private var pendingFileComplete: CompletableDeferred<FileTransferComplete>? = null
+
+    @Volatile
+    var desktopVideoListener: ((ByteArray) -> Unit)? = null
 
     private var cameraStreamer: CameraStreamer? = null
     private var micStreamer: MicStreamer? = null
@@ -287,8 +293,14 @@ object BridgeSessionManager {
         readerJob = scope.launch {
             runCatching {
                 while (isActive && client === active) {
-                    val env = active.readControlEnvelope()
+                    val wireFrame = active.readWireFrame()
                     lastActivityMs = System.currentTimeMillis()
+                    if (wireFrame.header.channel == Channel.VIDEO) {
+                        desktopVideoListener?.invoke(wireFrame.payload)
+                        continue
+                    }
+                    if (wireFrame.header.channel != Channel.CONTROL) continue
+                    val env = ControlEnvelope.ADAPTER.decode(wireFrame.payload)
                     val pingTs = env.command?.ping_timestamp_us
                     if (pingTs != null && pingTs != 0L) {
                         runCatching { active.sendPong(pingTs) }
@@ -365,6 +377,48 @@ object BridgeSessionManager {
 
     fun setCameraFront(front: Boolean) {
         _state.value = _state.value.copy(cameraFront = front)
+    }
+
+    fun requestDesktopStream(
+        enabled: Boolean,
+        width: Int = 1280,
+        height: Int = 720,
+        fps: Int = 30,
+        bitrateBps: Int = 3_000_000,
+    ) {
+        val active = client ?: run {
+            _state.value = _state.value.copy(
+                desktopStreamActive = false,
+                status = "Connect to your PC before starting PC Screen view.",
+            )
+            return
+        }
+        _state.value = _state.value.copy(
+            desktopStreamActive = enabled,
+            status = if (enabled) "Requesting PC screen..." else "PC screen stopped",
+        )
+        scope.launch {
+            runCatching {
+                if (enabled) {
+                    active.sendStartStream(
+                        kind = StreamKind.STREAM_KIND_PC_DESKTOP,
+                        width = width,
+                        height = height,
+                        fps = fps,
+                        bitrateBps = bitrateBps,
+                        codec = "h264",
+                    )
+                } else {
+                    active.sendStopStream(StreamKind.STREAM_KIND_PC_DESKTOP)
+                }
+            }.onFailure { err ->
+                CrashLogStore.recordError("DesktopView", "Stream request failed: ${err.message}", err)
+                _state.value = _state.value.copy(
+                    desktopStreamActive = false,
+                    status = "PC screen request failed: ${err.message}",
+                )
+            }
+        }
     }
 
     fun reportScreenShareState(active: Boolean, message: String) {

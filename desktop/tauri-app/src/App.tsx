@@ -19,6 +19,13 @@ interface AdbDevice {
   transport_id: string | null;
 }
 
+interface MonitorInfo {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+}
+
 interface BridgeSnapshot {
   version: string;
   listening: boolean;
@@ -32,6 +39,9 @@ interface BridgeSnapshot {
   sync_clipboard: boolean;
   gyro_to_mouse: boolean;
   mdns_active: boolean;
+  desktop_stream_active: boolean;
+  desktop_frames_sent: number;
+  desktop_monitor_index: number;
   connected_device: string | null;
   connection_kind: string | null;
   sas_code: string | null;
@@ -60,7 +70,7 @@ interface BridgeSnapshot {
 }
 
 const FALLBACK_SNAPSHOT: BridgeSnapshot = {
-  version: "0.2.0",
+  version: "0.3.0",
   listening: false,
   host_ips: ["192.168.1.100"],
   selected_ip: "192.168.1.100",
@@ -73,6 +83,9 @@ const FALLBACK_SNAPSHOT: BridgeSnapshot = {
   sync_clipboard: false,
   gyro_to_mouse: false,
   mdns_active: false,
+  desktop_stream_active: false,
+  desktop_frames_sent: 0,
+  desktop_monitor_index: 0,
   connected_device: null,
   connection_kind: null,
   sas_code: null,
@@ -116,6 +129,9 @@ export default function App() {
   const [injectInput, setInjectInput] = useState(true);
   const [syncClipboard, setSyncClipboard] = useState(true);
   const [virtualDisplay, setVirtualDisplay] = useState(false);
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [monitorIndex, setMonitorIndex] = useState(0);
+  const [desktopMaxSide, setDesktopMaxSide] = useState(1280);
   const [showAdvancedAdb, setShowAdvancedAdb] = useState(false);
   const [adbDevices, setAdbDevices] = useState<AdbDevice[]>([]);
   const [adbHostPort, setAdbHostPort] = useState("");
@@ -156,6 +172,9 @@ export default function App() {
   useEffect(() => {
     if (!isTauriRuntime()) return;
     void refreshSnapshot();
+    void invoke<MonitorInfo[]>("list_pc_monitors")
+      .then((list) => setMonitors(list))
+      .catch(() => {});
     const timer = window.setInterval(() => void refreshSnapshot(), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -216,6 +235,25 @@ export default function App() {
         maxFps: 60,
       });
       setStatusMessage(msg);
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleToggleDesktopStream() {
+    if (!isTauriRuntime()) return;
+    const nextEnabled = !snapshot.desktop_stream_active;
+    const bitrate = desktopMaxSide >= 1920 ? 6_000_000 : desktopMaxSide >= 1280 ? 3_000_000 : 1_500_000;
+    try {
+      const msg = await invoke<string>("set_desktop_stream", {
+        enabled: nextEnabled,
+        monitorIndex,
+        maxLongSide: desktopMaxSide,
+        fps: desktopMaxSide >= 1280 ? 30 : 20,
+        bitrateBps: bitrate,
+      });
+      setStatusMessage(msg);
+      await refreshSnapshot();
     } catch (err) {
       setStatusMessage(String(err));
     }
@@ -307,7 +345,7 @@ export default function App() {
           <div className="brand">
             <h1>
               MobiDock MobileDesk Bridge
-              <span className="version-pill">v{snapshot.version || "0.2.0"}</span>
+              <span className="version-pill">v{snapshot.version || "0.3.0"}</span>
             </h1>
             <p>Private local bridge between your Android phone and Windows PC</p>
           </div>
@@ -485,6 +523,43 @@ export default function App() {
           </button>
 
           <div className="details-box">
+            <h2 style={{ fontSize: "14px", marginBottom: "4px" }}>PC → Phone Screen Mirror</h2>
+            <p className="meta">
+              Show your Windows desktop on your phone (works in both Standard and Full editions).
+            </p>
+            {monitors.length > 0 && (
+              <select
+                className="select"
+                value={monitorIndex}
+                onChange={(e) => setMonitorIndex(Number(e.target.value))}
+              >
+                {monitors.map((m) => (
+                  <option key={m.index} value={m.index}>
+                    {m.name} ({m.width}×{m.height})
+                  </option>
+                ))}
+              </select>
+            )}
+            <select
+              className="select"
+              value={desktopMaxSide}
+              onChange={(e) => setDesktopMaxSide(Number(e.target.value))}
+            >
+              <option value={1920}>1080p · 30 FPS (6 Mbps)</option>
+              <option value={1280}>720p · 30 FPS (3 Mbps)</option>
+              <option value={960}>540p · 20 FPS (1.5 Mbps)</option>
+            </select>
+            <button
+              className={`btn ${snapshot.desktop_stream_active ? "btn-green" : "btn-secondary"}`}
+              onClick={() => void handleToggleDesktopStream()}
+            >
+              {snapshot.desktop_stream_active
+                ? `Stop PC Screen Share (${snapshot.desktop_frames_sent} frames)`
+                : "Share PC Screen to Phone"}
+            </button>
+          </div>
+
+          <div className="details-box">
             <button
               className="btn btn-secondary btn-small"
               onClick={() => setShowAdvancedAdb((prev) => !prev)}
@@ -569,7 +644,7 @@ export default function App() {
         <div className="credits-row">
           <img src={mobidockWordmark} alt="MobiDock logo" className="credits-wordmark" />
           <div className="meta">
-            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.2.0"}</strong>
+            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.3.0"}</strong>
             <br />
             Developer: <strong>HasithaLWi (Hasitha Wijesinghe)</strong> · Team:{" "}
             <strong>Zentinova</strong>

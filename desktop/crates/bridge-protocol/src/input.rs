@@ -21,6 +21,7 @@ pub enum InputPacketKind {
     GamepadButton = 7,
     SensorSample = 8,
     KeyUnicode = 9,
+    MouseMoveAbsolute = 10,
 }
 
 impl TryFrom<u8> for InputPacketKind {
@@ -37,6 +38,7 @@ impl TryFrom<u8> for InputPacketKind {
             7 => Ok(Self::GamepadButton),
             8 => Ok(Self::SensorSample),
             9 => Ok(Self::KeyUnicode),
+            10 => Ok(Self::MouseMoveAbsolute),
             _ => Err(ProtocolError::InvalidInputPacket("unknown InputPacketKind")),
         }
     }
@@ -127,5 +129,17 @@ mod tests {
             code: '@' as u32,
         };
         assert_eq!(InputPacket::decode(&sym.encode_bytes()).unwrap(), sym);
+
+        let abs = InputPacket {
+            kind: InputPacketKind::MouseMoveAbsolute,
+            pointer_id: 0,
+            buttons: 1,
+            x: 0.5,
+            y: 0.25,
+            aux_a: 0.0,
+            aux_b: 0.0,
+            code: 0,
+        };
+        assert_eq!(InputPacket::decode(&abs.encode_bytes()).unwrap(), abs);
     }
 }

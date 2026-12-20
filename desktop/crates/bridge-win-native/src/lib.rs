@@ -4,6 +4,7 @@ use bridge_protocol::InputPacket;
 use thiserror::Error;
 
 pub mod av;
+pub mod capture;
 
 #[cfg(target_os = "windows")]
 pub mod win32;

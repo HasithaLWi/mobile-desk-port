@@ -6,13 +6,14 @@ use std::{
     },
 };
 
-use bridge_daemon::{BridgeDaemon, BridgeSnapshot, DaemonConfig};
+use bridge_daemon::{BridgeDaemon, BridgeSnapshot, DaemonConfig, DesktopStreamControl};
 use bridge_mirror::{
     new_live_video_slot, viewport::native::ViewportController, KeymapProfile, LiveVideoSlot,
     ViewportConfig,
 };
 use bridge_protocol::{format_pairing_uri, pb::NotificationAction};
 use bridge_transport::adb::{AdbDevice, AdbManager};
+use bridge_win_native::capture::{list_monitors as win_list_monitors, MonitorInfo};
 use qrcode::{render::svg, QrCode};
 use tauri::State;
 use tokio::sync::{watch, Mutex, RwLock};
@@ -155,6 +156,35 @@ async fn set_gyro_to_mouse(state: State<'_, AppState>, enabled: bool) -> Result<
 }
 
 #[tauri::command]
+async fn list_pc_monitors() -> Result<Vec<MonitorInfo>, String> {
+    Ok(win_list_monitors())
+}
+
+#[tauri::command]
+async fn set_desktop_stream(
+    state: State<'_, AppState>,
+    enabled: bool,
+    monitor_index: Option<usize>,
+    max_long_side: Option<u32>,
+    fps: Option<u32>,
+    bitrate_bps: Option<u32>,
+) -> Result<String, String> {
+    let daemon = state.daemon.read().await.clone();
+    daemon.set_desktop_stream(DesktopStreamControl {
+        enabled,
+        monitor_index: monitor_index.unwrap_or(0),
+        max_long_side: max_long_side.unwrap_or(1280),
+        fps: fps.unwrap_or(30),
+        bitrate_bps: bitrate_bps.unwrap_or(3_000_000),
+    })?;
+    Ok(if enabled {
+        "Sharing PC screen to phone.".into()
+    } else {
+        "Stopped PC screen share.".into()
+    })
+}
+
+#[tauri::command]
 async fn list_adb_devices() -> Result<Vec<AdbDevice>, String> {
     let adb = AdbManager::discover().map_err(|e| e.to_string())?;
     adb.list_devices().map_err(|e| e.to_string())
@@ -238,6 +268,8 @@ pub fn run() {
             send_notification_action,
             request_biometric_approval,
             set_gyro_to_mouse,
+            list_pc_monitors,
+            set_desktop_stream,
             list_adb_devices,
             pair_adb_wireless,
             connect_adb_wireless,

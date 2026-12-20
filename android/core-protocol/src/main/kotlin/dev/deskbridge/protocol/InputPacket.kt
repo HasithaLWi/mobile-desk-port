@@ -12,7 +12,8 @@ enum class InputPacketKind(val code: Byte) {
     GAMEPAD_AXIS(6),
     GAMEPAD_BUTTON(7),
     SENSOR_SAMPLE(8),
-    KEY_UNICODE(9);
+    KEY_UNICODE(9),
+    MOUSE_MOVE_ABSOLUTE(10);
 
     companion object {
         fun fromCode(code: Byte): InputPacketKind =

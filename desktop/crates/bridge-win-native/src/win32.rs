@@ -24,10 +24,10 @@ use windows_sys::Win32::{
         Input::{
             KeyboardAndMouse::{
                 SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-                KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-                MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-                MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-                MOUSEINPUT,
+                KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
             },
             Pointer::{
                 InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -223,6 +223,20 @@ impl InputInjector for Win32InputInjector {
                 if dx != 0 || dy != 0 {
                     self.send_mouse(dx, dy, 0, MOUSEEVENTF_MOVE)?;
                 }
+                if packet.buttons != self.last_buttons {
+                    self.sync_buttons(packet.buttons)?;
+                }
+                Ok(())
+            }
+            InputPacketKind::MouseMoveAbsolute => {
+                let ax = (packet.x.clamp(0.0, 1.0) * 65535.0).round() as i32;
+                let ay = (packet.y.clamp(0.0, 1.0) * 65535.0).round() as i32;
+                self.send_mouse(
+                    ax,
+                    ay,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )?;
                 if packet.buttons != self.last_buttons {
                     self.sync_buttons(packet.buttons)?;
                 }

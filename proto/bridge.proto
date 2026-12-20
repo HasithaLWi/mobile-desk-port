@@ -69,6 +69,7 @@ enum StreamKind {
   STREAM_KIND_SYSTEM_AUDIO = 5;
   STREAM_KIND_TOUCHPAD = 6;
   STREAM_KIND_SENSORS = 7;
+  STREAM_KIND_PC_DESKTOP = 8;
 }
 
 message StreamConfig {

@@ -11,13 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bridge_mirror::{new_live_video_slot, KeymapProfile, LiveVideoSlot, VideoDecoder};
+use bridge_mirror::{
+    fit_even_dimensions, new_live_video_slot, H264DesktopEncoder, KeymapProfile, LiveVideoSlot,
+    VideoDecoder,
+};
 use bridge_protocol::{
     format_pairing_uri,
     pb::{
         control_command::Payload as CmdPayload, control_envelope::Body, BiometricAuthRequest,
         ClipboardSync, ControlCommand, FileTransferAck, FileTransferComplete, NotificationAction,
-        RemoteInputCommand,
+        RemoteInputCommand, StreamKind,
     },
     random_nonce_32, Channel, DeviceIdentity, Frame, InputPacket, InputPacketKind,
     AudioCodec, AudioFrameHeader, AUDIO_HEADER_LEN,
@@ -29,6 +32,7 @@ use bridge_transport::{
 };
 use bridge_win_native::{
     av::{AudioJitterBuffer, SharedVideoPublisher},
+    capture::{new_captured_frame_slot, DesktopCapturer},
     default_clipboard_port, default_input_injector,
 };
 use bytes::BytesMut;
@@ -103,6 +107,27 @@ pub struct NotificationEntry {
     pub actions: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopStreamControl {
+    pub enabled: bool,
+    pub monitor_index: usize,
+    pub max_long_side: u32,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+}
+
+impl Default for DesktopStreamControl {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            monitor_index: 0,
+            max_long_side: 1280,
+            fps: 30,
+            bitrate_bps: 3_000_000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BridgeSnapshot {
     pub version: String,
@@ -117,6 +142,9 @@ pub struct BridgeSnapshot {
     pub sync_clipboard: bool,
     pub gyro_to_mouse: bool,
     pub mdns_active: bool,
+    pub desktop_stream_active: bool,
+    pub desktop_frames_sent: u64,
+    pub desktop_monitor_index: usize,
     pub connected_device: Option<String>,
     pub connection_kind: Option<ConnectionKind>,
     pub sas_code: Option<String>,
@@ -260,6 +288,8 @@ pub struct BridgeDaemon {
     auth_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<BiometricAuthRequest>>>,
     remote_input_tx: mpsc::UnboundedSender<RemoteInputCommand>,
     remote_input_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<RemoteInputCommand>>>,
+    desktop_tx: mpsc::UnboundedSender<DesktopStreamControl>,
+    desktop_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<DesktopStreamControl>>>,
 }
 
 impl BridgeDaemon {
@@ -272,6 +302,7 @@ impl BridgeDaemon {
         let (action_tx, action_rx) = mpsc::unbounded_channel();
         let (auth_tx, auth_rx) = mpsc::unbounded_channel();
         let (remote_input_tx, remote_input_rx) = mpsc::unbounded_channel();
+        let (desktop_tx, desktop_rx) = mpsc::unbounded_channel();
         let identity = Arc::new(load_or_generate_identity(config.identity_path.as_deref()));
         let host_ips = list_local_ipv4s();
         let selected_ip = host_ips
@@ -312,6 +343,8 @@ impl BridgeDaemon {
             auth_rx: tokio::sync::Mutex::new(Some(auth_rx)),
             remote_input_tx,
             remote_input_rx: tokio::sync::Mutex::new(Some(remote_input_rx)),
+            desktop_tx,
+            desktop_rx: tokio::sync::Mutex::new(Some(desktop_rx)),
         }
     }
 
@@ -341,6 +374,12 @@ impl BridgeDaemon {
     pub fn send_remote_input(&self, cmd: RemoteInputCommand) -> Result<(), String> {
         self.remote_input_tx
             .send(cmd)
+            .map_err(|_| "no active phone session".into())
+    }
+
+    pub fn set_desktop_stream(&self, cfg: DesktopStreamControl) -> Result<(), String> {
+        self.desktop_tx
+            .send(cfg)
             .map_err(|_| "no active phone session".into())
     }
 
@@ -445,6 +484,7 @@ impl BridgeDaemon {
         let mut action_rx = self.action_rx.lock().await.take();
         let mut auth_rx = self.auth_rx.lock().await.take();
         let mut remote_input_rx = self.remote_input_rx.lock().await.take();
+        let mut desktop_rx = self.desktop_rx.lock().await.take();
         let _ = self
             .run_session(
                 stream,
@@ -453,6 +493,7 @@ impl BridgeDaemon {
                 &mut action_rx,
                 &mut auth_rx,
                 &mut remote_input_rx,
+                &mut desktop_rx,
                 false,
                 None,
             )
@@ -534,6 +575,7 @@ impl BridgeDaemon {
         let mut action_rx = self.action_rx.lock().await.take();
         let mut auth_rx = self.auth_rx.lock().await.take();
         let mut remote_input_rx = self.remote_input_rx.lock().await.take();
+        let mut desktop_rx = self.desktop_rx.lock().await.take();
 
         loop {
             let accept_res = tokio::select! {
@@ -597,6 +639,7 @@ impl BridgeDaemon {
                     &mut action_rx,
                     &mut auth_rx,
                     &mut remote_input_rx,
+                    &mut desktop_rx,
                     true,
                     Some(&mut shutdown_rx),
                 )
@@ -607,6 +650,7 @@ impl BridgeDaemon {
                 snap.connected_device = None;
                 snap.connection_kind = None;
                 snap.sas_code = None;
+                snap.desktop_stream_active = false;
                 snap.last_disconnect_reason = Some(format!(
                     "{device_name} {reason} — ready to reconnect."
                 ));
@@ -636,6 +680,7 @@ impl BridgeDaemon {
         action_rx: &mut Option<mpsc::UnboundedReceiver<NotificationAction>>,
         auth_rx: &mut Option<mpsc::UnboundedReceiver<BiometricAuthRequest>>,
         remote_input_rx: &mut Option<mpsc::UnboundedReceiver<RemoteInputCommand>>,
+        desktop_rx: &mut Option<mpsc::UnboundedReceiver<DesktopStreamControl>>,
         enable_host_heartbeat: bool,
         mut shutdown_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> String {
@@ -649,6 +694,15 @@ impl BridgeDaemon {
         let mut clip_tick = tokio::time::interval(Duration::from_millis(400));
         let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(3));
         heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut desktop_tick = tokio::time::interval(Duration::from_millis(33));
+        desktop_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut desktop_cfg = DesktopStreamControl::default();
+        let mut desktop_capturer: Option<DesktopCapturer> = None;
+        let desktop_slot = new_captured_frame_slot();
+        let mut desktop_encoder: Option<H264DesktopEncoder> = None;
+        let mut desktop_last_seq = 0u64;
+        let mut desktop_out_seq = 0u32;
+        let mut desktop_last_kf = Instant::now();
         let mut last_activity = Instant::now();
         let mut pending_challenges: HashMap<String, Vec<u8>> = HashMap::new();
 
@@ -690,20 +744,62 @@ impl BridgeDaemon {
                             };
                             match env.body {
                                 Some(Body::Command(cmd)) => {
-                                    if let Some(CmdPayload::PingTimestampUs(ts)) = cmd.payload {
-                                        seq += 1;
-                                        let pong = ControlCommand {
-                                            payload: Some(CmdPayload::PongTimestampUs(ts)),
-                                        };
-                                        match encode_control(seq, Body::Command(pong)) {
-                                            Ok(out) => {
-                                                if let Err(e) = write_frame(&mut stream, &out).await {
-                                                    break format!("connection lost ({e})");
+                                    match cmd.payload {
+                                        Some(CmdPayload::PingTimestampUs(ts)) => {
+                                            seq += 1;
+                                            let pong = ControlCommand {
+                                                payload: Some(CmdPayload::PongTimestampUs(ts)),
+                                            };
+                                            match encode_control(seq, Body::Command(pong)) {
+                                                Ok(out) => {
+                                                    if let Err(e) = write_frame(&mut stream, &out).await {
+                                                        break format!("connection lost ({e})");
+                                                    }
+                                                }
+                                                Err(e) => break format!("encode error ({e})"),
+                                            }
+                                            self.snapshot.write().await.pings_answered += 1;
+                                        }
+                                        Some(CmdPayload::StartStream(sc))
+                                            if sc.kind == StreamKind::PcDesktop as i32 =>
+                                        {
+                                            desktop_cfg = DesktopStreamControl {
+                                                enabled: true,
+                                                monitor_index: desktop_cfg.monitor_index,
+                                                max_long_side: sc.width.max(sc.height).max(480),
+                                                fps: sc.fps.clamp(10, 60),
+                                                bitrate_bps: sc.bitrate_bps.clamp(500_000, 12_000_000),
+                                            };
+                                            desktop_encoder = None;
+                                            desktop_last_seq = 0;
+                                            desktop_capturer = None;
+                                            match DesktopCapturer::start(
+                                                desktop_cfg.monitor_index,
+                                                desktop_cfg.fps,
+                                                desktop_slot.clone(),
+                                            ) {
+                                                Ok(cap) => {
+                                                    desktop_capturer = Some(cap);
+                                                    let mut snap = self.snapshot.write().await;
+                                                    snap.desktop_stream_active = true;
+                                                    snap.last_error = None;
+                                                }
+                                                Err(err) => {
+                                                    let mut snap = self.snapshot.write().await;
+                                                    snap.desktop_stream_active = false;
+                                                    snap.last_error = Some(err);
                                                 }
                                             }
-                                            Err(e) => break format!("encode error ({e})"),
                                         }
-                                        self.snapshot.write().await.pings_answered += 1;
+                                        Some(CmdPayload::StopStream(kind))
+                                            if kind == StreamKind::PcDesktop as i32 =>
+                                        {
+                                            desktop_cfg.enabled = false;
+                                            desktop_capturer = None;
+                                            desktop_encoder = None;
+                                            self.snapshot.write().await.desktop_stream_active = false;
+                                        }
+                                        _ => {}
                                     }
                                 }
                                 Some(Body::Clipboard(clip)) => {
@@ -1024,9 +1120,93 @@ impl BridgeDaemon {
                         }
                     }
                 }
+                Some(next_cfg) = async {
+                    match desktop_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    desktop_cfg = next_cfg;
+                    desktop_capturer = None;
+                    desktop_encoder = None;
+                    desktop_last_seq = 0;
+                    if desktop_cfg.enabled {
+                        match DesktopCapturer::start(
+                            desktop_cfg.monitor_index,
+                            desktop_cfg.fps,
+                            desktop_slot.clone(),
+                        ) {
+                            Ok(cap) => {
+                                desktop_capturer = Some(cap);
+                                let mut snap = self.snapshot.write().await;
+                                snap.desktop_stream_active = true;
+                                snap.desktop_monitor_index = desktop_cfg.monitor_index;
+                                snap.last_error = None;
+                            }
+                            Err(err) => {
+                                let mut snap = self.snapshot.write().await;
+                                snap.desktop_stream_active = false;
+                                snap.last_error = Some(err);
+                            }
+                        }
+                    } else {
+                        self.snapshot.write().await.desktop_stream_active = false;
+                    }
+                }
+                _ = desktop_tick.tick(), if desktop_capturer.is_some() => {
+                    let next_frame = desktop_slot
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().cloned());
+                    if let Some((fseq, rgba_frame)) = next_frame {
+                        if fseq != desktop_last_seq {
+                            desktop_last_seq = fseq;
+                            let (ew, eh) = fit_even_dimensions(
+                                rgba_frame.width,
+                                rgba_frame.height,
+                                desktop_cfg.max_long_side,
+                            );
+                            if desktop_encoder.as_ref().map(|e| (e.width(), e.height())) != Some((ew, eh)) {
+                                desktop_encoder = H264DesktopEncoder::new(
+                                    ew,
+                                    eh,
+                                    desktop_cfg.fps,
+                                    desktop_cfg.bitrate_bps,
+                                )
+                                .ok();
+                                desktop_last_kf = Instant::now();
+                                if let Some(ref mut enc) = desktop_encoder {
+                                    enc.force_keyframe();
+                                }
+                            }
+                            if let Some(ref mut enc) = desktop_encoder {
+                                if desktop_last_kf.elapsed() >= Duration::from_secs(1) {
+                                    enc.force_keyframe();
+                                    desktop_last_kf = Instant::now();
+                                }
+                                if let Ok(payload) = enc.encode_rgba_packet(
+                                    &rgba_frame.rgba,
+                                    rgba_frame.width,
+                                    rgba_frame.height,
+                                    rgba_frame.pts_us,
+                                ) {
+                                    desktop_out_seq = desktop_out_seq.wrapping_add(1);
+                                    if let Ok(frame) = Frame::new(Channel::Video, 3, desktop_out_seq, payload) {
+                                        if let Err(e) = write_frame(&mut stream, &frame).await {
+                                            break format!("connection lost ({e})");
+                                        }
+                                        self.snapshot.write().await.desktop_frames_sent += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         };
 
+        drop(desktop_capturer);
+        self.snapshot.write().await.desktop_stream_active = false;
         if let Some(leftover) = active_transfer.take() {
             leftover.abort();
         }
@@ -1043,7 +1223,7 @@ mod tests {
     async fn daemon_initializes_snapshot_and_keymap() {
         let daemon = BridgeDaemon::new(DaemonConfig::default());
         let snap = daemon.snapshot().await;
-        assert_eq!(snap.version, "0.2.0");
+        assert_eq!(snap.version, "0.3.0");
         assert_eq!(snap.control_port, DEFAULT_CONTROL_PORT);
         assert_eq!(snap.active_keymap, "Default Touch + Keyboard");
         assert!(snap.pairing_uri.starts_with("deskbridge://pair?"));

@@ -40,6 +40,12 @@ class ProtocolTests {
         val encoded = pkt.encode()
         assertEquals(InputPacket.INPUT_PACKET_LEN, encoded.size)
         assertEquals(pkt, InputPacket.decode(encoded))
+
+        val sym = InputPacket(kind = InputPacketKind.KEY_UNICODE, buttons = 1, code = '@'.code.toUInt())
+        assertEquals(sym, InputPacket.decode(sym.encode()))
+
+        val abs = InputPacket(kind = InputPacketKind.MOUSE_MOVE_ABSOLUTE, buttons = 1, x = 0.5f, y = 0.25f)
+        assertEquals(abs, InputPacket.decode(abs.encode()))
     }
 
     @Test

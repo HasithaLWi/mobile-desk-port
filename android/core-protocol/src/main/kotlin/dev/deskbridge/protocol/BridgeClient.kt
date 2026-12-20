@@ -12,6 +12,8 @@ import dev.deskbridge.protocol.proto.FileTransferOffer
 import dev.deskbridge.protocol.proto.NotificationEvent
 import dev.deskbridge.protocol.proto.PairConfirm
 import dev.deskbridge.protocol.proto.PairRequest
+import dev.deskbridge.protocol.proto.StreamConfig
+import dev.deskbridge.protocol.proto.StreamKind
 import okio.ByteString.Companion.toByteString
 import java.io.Closeable
 import java.io.InputStream
@@ -224,6 +226,39 @@ class BridgeClient(
     }
 
     fun readControlEnvelope(): ControlEnvelope = readControl()
+
+    fun readWireFrame(): WireFrame {
+        val input = checkNotNull(tcpIn) { "Not connected" }
+        return WireFrame.readFrom(input)
+    }
+
+    fun sendStartStream(
+        kind: StreamKind,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int,
+        codec: String = "h264",
+    ) {
+        sendControl(
+            ControlEnvelope(
+                command = ControlCommand(
+                    start_stream = StreamConfig(
+                        kind = kind,
+                        width = width,
+                        height = height,
+                        fps = fps,
+                        bitrate_bps = bitrateBps,
+                        codec = codec,
+                    ),
+                ),
+            ),
+        )
+    }
+
+    fun sendStopStream(kind: StreamKind) {
+        sendControl(ControlEnvelope(command = ControlCommand(stop_stream = kind)))
+    }
 
     fun sendNotificationEvent(
         notificationId: String,
