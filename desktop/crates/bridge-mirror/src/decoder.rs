@@ -57,15 +57,46 @@ impl VideoDecoder {
                     );
                 }
                 let decoder = self.h264.as_mut().expect("decoder initialized");
-                match decoder.decode(body) {
-                    Ok(Some(yuv)) => {
-                        let (w, h) = yuv.dimensions();
-                        let (ys, us, vs) = yuv.strides();
-                        let frame = i420_to_nv12(yuv.y(), ys, yuv.u(), us, yuv.v(), vs, w, h)?;
-                        Ok(Some((header, frame)))
+                let mut latest: Option<Nv12Frame> = None;
+                let mut last_err: Option<String> = None;
+                let mut saw_nalu = false;
+                for nalu in openh264::nal_units(body) {
+                    saw_nalu = true;
+                    match decoder.decode(nalu) {
+                        Ok(Some(yuv)) => {
+                            let (w, h) = yuv.dimensions();
+                            let (ys, us, vs) = yuv.strides();
+                            if let Ok(frame) =
+                                i420_to_nv12(yuv.y(), ys, yuv.u(), us, yuv.v(), vs, w, h)
+                            {
+                                latest = Some(frame);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            last_err = Some(format!("openh264 decode: {e}"));
+                        }
                     }
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(format!("openh264 decode: {e}")),
+                }
+                if let Some(frame) = latest {
+                    Ok(Some((header, frame)))
+                } else if let Some(err) = last_err {
+                    Err(err)
+                } else if !saw_nalu {
+                    // Fallback if caller passed a raw single NALU without start code.
+                    match decoder.decode(body) {
+                        Ok(Some(yuv)) => {
+                            let (w, h) = yuv.dimensions();
+                            let (ys, us, vs) = yuv.strides();
+                            let frame =
+                                i420_to_nv12(yuv.y(), ys, yuv.u(), us, yuv.v(), vs, w, h)?;
+                            Ok(Some((header, frame)))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(format!("openh264 decode: {e}")),
+                    }
+                } else {
+                    Ok(None)
                 }
             }
         }

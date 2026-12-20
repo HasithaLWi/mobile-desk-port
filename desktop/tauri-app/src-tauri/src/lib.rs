@@ -1,3 +1,5 @@
+mod scrcpy_session;
+
 use std::{
     path::PathBuf,
     sync::{
@@ -12,9 +14,10 @@ use bridge_mirror::{
     ViewportConfig,
 };
 use bridge_protocol::{format_pairing_uri, pb::NotificationAction};
-use bridge_transport::adb::{AdbDevice, AdbManager};
+use bridge_transport::adb::{check_adb_environment, AdbDevice, AdbEnvironmentStatus, AdbManager};
 use bridge_win_native::capture::{list_monitors as win_list_monitors, MonitorInfo};
 use qrcode::{render::svg, QrCode};
+use scrcpy_session::{ScrcpyController, ScrcpyStatus};
 use tauri::State;
 use tokio::sync::{watch, Mutex, RwLock};
 
@@ -22,6 +25,7 @@ struct AppState {
     daemon: Arc<RwLock<Arc<BridgeDaemon>>>,
     video_slot: LiveVideoSlot,
     viewport: ViewportController,
+    scrcpy: ScrcpyController,
     session_running: Arc<AtomicBool>,
     shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
 }
@@ -185,6 +189,73 @@ async fn set_desktop_stream(
 }
 
 #[tauri::command]
+async fn send_file_to_phone(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<String, String> {
+    let target_path = if let Some(p) = path.filter(|s| !s.trim().is_empty()) {
+        PathBuf::from(p)
+    } else {
+        let picked = tokio::task::spawn_blocking(|| rfd::FileDialog::new().pick_file())
+            .await
+            .map_err(|e| e.to_string())?;
+        match picked {
+            Some(p) => p,
+            None => return Ok("File selection cancelled.".into()),
+        }
+    };
+    let name = target_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let daemon = state.daemon.read().await.clone();
+    daemon.send_file_to_phone(target_path)?;
+    Ok(format!("Sending {name} to phone..."))
+}
+
+#[tauri::command]
+async fn check_adb_status() -> Result<AdbEnvironmentStatus, String> {
+    Ok(check_adb_environment())
+}
+
+#[tauri::command]
+async fn get_scrcpy_status(state: State<'_, AppState>) -> Result<ScrcpyStatus, String> {
+    Ok(state.scrcpy.status())
+}
+
+#[tauri::command]
+async fn start_scrcpy_mirror(
+    state: State<'_, AppState>,
+    serial: String,
+    max_size: Option<u32>,
+    max_fps: Option<u32>,
+    bitrate_bps: Option<u32>,
+    virtual_display: Option<bool>,
+) -> Result<String, String> {
+    let slot = state.video_slot.clone();
+    let ctrl = state.scrcpy.clone();
+    tokio::task::spawn_blocking(move || {
+        ctrl.start(
+            serial.trim().to_string(),
+            max_size.unwrap_or(1280),
+            max_fps.unwrap_or(60),
+            bitrate_bps.unwrap_or(8_000_000),
+            virtual_display.unwrap_or(false),
+            slot,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn stop_scrcpy_mirror(state: State<'_, AppState>) -> Result<String, String> {
+    state.scrcpy.stop();
+    Ok("Pro Mode stopped.".into())
+}
+
+#[tauri::command]
 async fn list_adb_devices() -> Result<Vec<AdbDevice>, String> {
     let adb = AdbManager::discover().map_err(|e| e.to_string())?;
     adb.list_devices().map_err(|e| e.to_string())
@@ -234,8 +305,13 @@ async fn launch_native_viewport(
         cfg.max_fps = fps;
     }
     let daemon_ref = state.daemon.clone();
+    let scrcpy_ref = state.scrcpy.clone();
     let on_remote_input: bridge_mirror::viewport::native::RemoteInputCallback =
         Arc::new(move |cmd| {
+            // Prefer low-latency scrcpy-server control socket when Pro Mode is active.
+            if scrcpy_ref.send_remote_input(&cmd) {
+                return;
+            }
             if let Ok(guard) = daemon_ref.try_read() {
                 let _ = guard.send_remote_input(cmd);
             }
@@ -257,6 +333,7 @@ pub fn run() {
             daemon: Arc::new(RwLock::new(daemon)),
             video_slot,
             viewport: ViewportController::new(),
+            scrcpy: ScrcpyController::new(),
             session_running: Arc::new(AtomicBool::new(false)),
             shutdown_tx: Arc::new(Mutex::new(None)),
         })
@@ -270,6 +347,11 @@ pub fn run() {
             set_gyro_to_mouse,
             list_pc_monitors,
             set_desktop_stream,
+            send_file_to_phone,
+            check_adb_status,
+            get_scrcpy_status,
+            start_scrcpy_mirror,
+            stop_scrcpy_mirror,
             list_adb_devices,
             pair_adb_wireless,
             connect_adb_wireless,

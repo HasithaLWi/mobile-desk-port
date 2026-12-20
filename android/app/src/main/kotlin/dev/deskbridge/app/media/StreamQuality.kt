@@ -8,10 +8,10 @@ enum class StreamQuality(
     val targetFps: Int,
     val bitrateBps: Int,
 ) {
-    NATIVE("Native", 0, 30, 6_000_000),
-    HD_1080P("1080p", 1080, 30, 8_000_000),
-    HD_720P("720p", 720, 30, 4_000_000),
-    SAVER_540P("540p", 540, 20, 2_000_000);
+    NATIVE("Native", 0, 30, 3_500_000),
+    HD_1080P("1080p", 1080, 30, 5_000_000),
+    HD_720P("720p", 720, 30, 2_500_000),
+    SAVER_540P("540p", 540, 20, 1_500_000);
 
     fun resolveSize(screenW: Int, screenH: Int): Pair<Int, Int> {
         val rawW = screenW.coerceAtLeast(2)

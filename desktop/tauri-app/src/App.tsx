@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import mobidockIcon from "./assets/mobidock-icon.png";
 import mobidockWordmark from "./assets/mobidock-wordmark.png";
 
@@ -17,6 +18,22 @@ interface AdbDevice {
   state: string;
   model: string | null;
   transport_id: string | null;
+}
+
+interface AdbEnvStatus {
+  adb_available: boolean;
+  adb_path: string | null;
+  scrcpy_available: boolean;
+  scrcpy_jar_path: string | null;
+  hint: string;
+}
+
+interface ScrcpyStatus {
+  active: boolean;
+  serial: string | null;
+  width: number;
+  height: number;
+  message: string;
 }
 
 interface MonitorInfo {
@@ -55,6 +72,8 @@ interface BridgeSnapshot {
   input_injection_errors: number;
   video_frames_received: number;
   decoded_video_frames: number;
+  video_decode_errors: number;
+  last_video_error: string | null;
   last_video_resolution: string | null;
   audio_frames_received: number;
   audio_samples_buffered: number;
@@ -64,13 +83,17 @@ interface BridgeSnapshot {
   files_verified: number;
   file_bytes_received: number;
   last_saved_file: string | null;
+  files_sent: number;
+  file_bytes_sent: number;
+  last_sent_file: string | null;
+  last_file_status: string | null;
   notifications: NotificationEntry[];
   last_input_summary: string | null;
   active_keymap: string;
 }
 
 const FALLBACK_SNAPSHOT: BridgeSnapshot = {
-  version: "0.3.0",
+  version: "0.4.0",
   listening: false,
   host_ips: ["192.168.1.100"],
   selected_ip: "192.168.1.100",
@@ -99,6 +122,8 @@ const FALLBACK_SNAPSHOT: BridgeSnapshot = {
   input_injection_errors: 0,
   video_frames_received: 0,
   decoded_video_frames: 0,
+  video_decode_errors: 0,
+  last_video_error: null,
   last_video_resolution: null,
   audio_frames_received: 0,
   audio_samples_buffered: 0,
@@ -108,6 +133,10 @@ const FALLBACK_SNAPSHOT: BridgeSnapshot = {
   files_verified: 0,
   file_bytes_received: 0,
   last_saved_file: null,
+  files_sent: 0,
+  file_bytes_sent: 0,
+  last_sent_file: null,
+  last_file_status: null,
   notifications: [],
   last_input_summary: null,
   active_keymap: "Default Touch + Keyboard",
@@ -134,8 +163,18 @@ export default function App() {
   const [desktopMaxSide, setDesktopMaxSide] = useState(1280);
   const [showAdvancedAdb, setShowAdvancedAdb] = useState(false);
   const [adbDevices, setAdbDevices] = useState<AdbDevice[]>([]);
+  const [adbEnv, setAdbEnv] = useState<AdbEnvStatus | null>(null);
+  const [adbInlineMsg, setAdbInlineMsg] = useState<string>("");
+  const [scrcpyStatus, setScrcpyStatus] = useState<ScrcpyStatus>({
+    active: false,
+    serial: null,
+    width: 0,
+    height: 0,
+    message: "",
+  });
   const [adbHostPort, setAdbHostPort] = useState("");
   const [adbPairCode, setAdbPairCode] = useState("");
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [statusMessage, setStatusMessage] = useState<string>(
     "Ready. Click Start Listening, then scan the QR code from MobiDock on your phone.",
   );
@@ -175,8 +214,33 @@ export default function App() {
     void invoke<MonitorInfo[]>("list_pc_monitors")
       .then((list) => setMonitors(list))
       .catch(() => {});
-    const timer = window.setInterval(() => void refreshSnapshot(), 1000);
-    return () => window.clearInterval(timer);
+    void invoke<AdbEnvStatus>("check_adb_status")
+      .then((env) => setAdbEnv(env))
+      .catch(() => {});
+    const timer = window.setInterval(() => {
+      void refreshSnapshot();
+      void invoke<ScrcpyStatus>("get_scrcpy_status")
+        .then((s) => setScrcpyStatus(s))
+        .catch(() => {});
+    }, 1000);
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+          const first = event.payload.paths[0];
+          void invoke<string>("send_file_to_phone", { path: first })
+            .then((msg) => setStatusMessage(msg))
+            .catch((err) => setStatusMessage(String(err)));
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      window.clearInterval(timer);
+      if (unlisten) unlisten();
+    };
   }, []);
 
   useEffect(() => {
@@ -283,14 +347,36 @@ export default function App() {
     }
   }
 
+  async function handleSendFileToPhone() {
+    if (!isTauriRuntime()) return;
+    try {
+      const msg = await invoke<string>("send_file_to_phone", { path: null });
+      setStatusMessage(msg);
+      await refreshSnapshot();
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
   async function handleRefreshAdb() {
     if (!isTauriRuntime()) return;
     try {
+      const env = await invoke<AdbEnvStatus>("check_adb_status");
+      setAdbEnv(env);
+      if (!env.adb_available) {
+        setAdbInlineMsg(env.hint);
+        setStatusMessage(env.hint);
+        return;
+      }
       const devices = await invoke<AdbDevice[]>("list_adb_devices");
       setAdbDevices(devices);
-      setStatusMessage(`Found ${devices.length} connected debugging device(s).`);
+      const msg = `Found ${devices.length} connected debugging device(s).`;
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
     } catch (err) {
-      setStatusMessage(String(err));
+      const msg = String(err);
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
     }
   }
 
@@ -301,9 +387,13 @@ export default function App() {
         hostPort: adbHostPort,
         code: adbPairCode,
       });
-      setStatusMessage(out.trim() || "Wireless debugging paired.");
+      const msg = out.trim() || "Wireless debugging paired. Now enter the Connect IP:Port and click Connect.";
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
     } catch (err) {
-      setStatusMessage(String(err));
+      const msg = String(err);
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
     }
   }
 
@@ -311,22 +401,64 @@ export default function App() {
     if (!isTauriRuntime()) return;
     try {
       const out = await invoke<string>("connect_adb_wireless", { hostPort: adbHostPort });
-      setStatusMessage(out.trim() || "Wireless debugging connect requested.");
+      const msg = out.trim() || "Wireless debugging connect requested.";
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
       await handleRefreshAdb();
     } catch (err) {
-      setStatusMessage(String(err));
+      const msg = String(err);
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
     }
   }
 
-  async function handleNotificationAction(notificationId: string, actionLabel: string) {
+  async function handleStartScrcpy(serial: string) {
+    if (!isTauriRuntime()) return;
+    try {
+      const msg = await invoke<string>("start_scrcpy_mirror", {
+        serial,
+        maxSize: 1280,
+        maxFps: 60,
+        bitrateBps: 8_000_000,
+        virtualDisplay,
+      });
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
+      await handleLaunchViewport();
+    } catch (err) {
+      const msg = String(err);
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
+    }
+  }
+
+  async function handleStopScrcpy() {
+    if (!isTauriRuntime()) return;
+    try {
+      const msg = await invoke<string>("stop_scrcpy_mirror");
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
+    } catch (err) {
+      setAdbInlineMsg(String(err));
+    }
+  }
+
+  async function handleNotificationAction(
+    notificationId: string,
+    actionLabel: string,
+    replyText?: string,
+  ) {
     if (!isTauriRuntime()) return;
     try {
       const msg = await invoke<string>("send_notification_action", {
         notificationId,
         actionLabel,
-        replyText: null,
+        replyText: replyText ?? null,
       });
       setStatusMessage(msg);
+      if (actionLabel === "reply") {
+        setReplyDrafts((prev) => ({ ...prev, [notificationId]: "" }));
+      }
     } catch (err) {
       setStatusMessage(String(err));
     }
@@ -345,7 +477,7 @@ export default function App() {
           <div className="brand">
             <h1>
               MobiDock MobileDesk Bridge
-              <span className="version-pill">v{snapshot.version || "0.3.0"}</span>
+              <span className="version-pill">v{snapshot.version || "0.4.0"}</span>
             </h1>
             <p>Private local bridge between your Android phone and Windows PC</p>
           </div>
@@ -459,11 +591,15 @@ export default function App() {
             </strong>
           </div>
           <div className="kv">
-            <span>Files Received</span>
+            <span>Files Received / Sent</span>
             <strong>
-              {snapshot.files_verified} ({snapshot.file_bytes_received.toLocaleString()} B)
+              {snapshot.files_verified} rx · {snapshot.files_sent} tx
             </strong>
           </div>
+          {snapshot.last_file_status && <div className="note-box">{snapshot.last_file_status}</div>}
+          <button className="btn btn-secondary" onClick={() => void handleSendFileToPhone()}>
+            Send File to Phone (or Drop Here)
+          </button>
           <div className="kv">
             <span>Video Frames</span>
             <strong>
@@ -471,6 +607,11 @@ export default function App() {
               {snapshot.last_video_resolution ? ` (${snapshot.last_video_resolution})` : ""}
             </strong>
           </div>
+          {snapshot.video_decode_errors > 0 && snapshot.last_video_error && (
+            <div className="note-box">
+              Video decode ({snapshot.video_decode_errors}): {snapshot.last_video_error}
+            </div>
+          )}
           <div className="kv">
             <span>Microphone Audio</span>
             <strong>{snapshot.audio_frames_received} chunks</strong>
@@ -562,24 +703,48 @@ export default function App() {
           <div className="details-box">
             <button
               className="btn btn-secondary btn-small"
-              onClick={() => setShowAdvancedAdb((prev) => !prev)}
+              onClick={() => {
+                const next = !showAdvancedAdb;
+                setShowAdvancedAdb(next);
+                if (next) void handleRefreshAdb();
+              }}
             >
               {showAdvancedAdb
-                ? "Hide Advanced: USB / Wireless Debugging"
-                : "Advanced: USB / Wireless Debugging (Optional)"}
+                ? "Hide Advanced: USB / Wireless Debugging (Pro Mode)"
+                : "Advanced: USB / Wireless Debugging (Pro Mode)"}
             </button>
             {showAdvancedAdb && (
               <>
                 <div className="note-box">
-                  <strong>What is the 6-digit code?</strong> Only needed if you want pro USB/Wi-Fi
-                  debugging features (no screen-share popup, game controllers). On your phone go to{" "}
-                  <em>Settings → Developer Options → Wireless Debugging → Pair device with pairing
-                  code</em>. You do <strong>not</strong> need this for normal QR pairing.
+                  {adbEnv ? adbEnv.hint : "Checking ADB & scrcpy-server availability..."}
+                  <br />
+                  <strong>6-digit code:</strong> Only for Developer Options → Wireless Debugging →
+                  Pair device. Not needed for normal QR pairing.
                 </div>
+                {adbInlineMsg && <div className="note-box">{adbInlineMsg}</div>}
                 <div className="kv">
                   <span>Detected Devices</span>
                   <strong>{adbDevices.length}</strong>
                 </div>
+                {adbDevices.map((dev) => (
+                  <div className="kv" key={dev.serial}>
+                    <span>
+                      {dev.model || dev.serial} ({dev.state})
+                    </span>
+                    <button
+                      className="btn btn-secondary btn-small"
+                      onClick={() =>
+                        void (scrcpyStatus.active && scrcpyStatus.serial === dev.serial
+                          ? handleStopScrcpy()
+                          : handleStartScrcpy(dev.serial))
+                      }
+                    >
+                      {scrcpyStatus.active && scrcpyStatus.serial === dev.serial
+                        ? "Stop Pro"
+                        : "Start Pro"}
+                    </button>
+                  </div>
+                ))}
                 <input
                   className="input"
                   value={adbHostPort}
@@ -626,6 +791,27 @@ export default function App() {
                 </div>
                 <p className="meta">{n.body}</p>
                 <div className="row">
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    value={replyDrafts[n.notification_id] ?? ""}
+                    onChange={(e) =>
+                      setReplyDrafts((prev) => ({ ...prev, [n.notification_id]: e.target.value }))
+                    }
+                    placeholder="Type reply..."
+                  />
+                  <button
+                    className="btn btn-small"
+                    onClick={() =>
+                      void handleNotificationAction(
+                        n.notification_id,
+                        "reply",
+                        replyDrafts[n.notification_id] ?? "",
+                      )
+                    }
+                  >
+                    Reply
+                  </button>
                   <button
                     className="btn btn-secondary btn-small"
                     onClick={() => handleNotificationAction(n.notification_id, "dismiss")}
@@ -644,7 +830,7 @@ export default function App() {
         <div className="credits-row">
           <img src={mobidockWordmark} alt="MobiDock logo" className="credits-wordmark" />
           <div className="meta">
-            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.3.0"}</strong>
+            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.4.0"}</strong>
             <br />
             Developer: <strong>HasithaLWi (Hasitha Wijesinghe)</strong> · Team:{" "}
             <strong>Zentinova</strong>

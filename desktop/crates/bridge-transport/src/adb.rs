@@ -79,6 +79,63 @@ impl Default for ScrcpyLaunchOptions {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdbEnvironmentStatus {
+    pub adb_available: bool,
+    pub adb_path: Option<String>,
+    pub scrcpy_available: bool,
+    pub scrcpy_jar_path: Option<String>,
+    pub hint: String,
+}
+
+pub fn check_adb_environment() -> AdbEnvironmentStatus {
+    let adb = find_adb_binary();
+    let jar = find_scrcpy_server_jar();
+    let hint = match (adb.is_some(), jar.is_some()) {
+        (true, true) => "Pro Mode ready (ADB + scrcpy-server detected).".into(),
+        (false, false) => "Install Android Platform-Tools (adb.exe) and place scrcpy-server.jar in %APPDATA%\\MobiDock\\ (or next to MobiDock.exe) to enable Pro Mode.".into(),
+        (false, true) => "adb.exe not found. Add platform-tools to PATH or place adb.exe next to MobiDock.exe.".into(),
+        (true, false) => "ADB found, but scrcpy-server.jar was not found. Place scrcpy-server.jar in %APPDATA%\\MobiDock\\ or set SCRCPY_SERVER_PATH.".into(),
+    };
+    AdbEnvironmentStatus {
+        adb_available: adb.is_some(),
+        adb_path: adb.map(|p| p.display().to_string()),
+        scrcpy_available: jar.is_some(),
+        scrcpy_jar_path: jar.map(|p| p.display().to_string()),
+        hint,
+    }
+}
+
+pub fn find_scrcpy_server_jar() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("SCRCPY_SERVER_PATH") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join("MobiDock"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        dirs.push(PathBuf::from(home).join("Downloads"));
+    }
+    for dir in dirs {
+        for name in ["scrcpy-server.jar", "scrcpy-server"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 impl ScrcpyLaunchOptions {
     /// Builds `app_process` arguments matching the `scrcpy-server` 3.x CLI contract.
     pub fn build_server_args(&self, remote_jar_path: &str) -> Vec<String> {
@@ -96,6 +153,10 @@ impl ScrcpyLaunchOptions {
             format!("video_bit_rate={}", self.video_bit_rate),
             format!("audio={}", self.audio_enabled),
             "control=true".into(),
+            "send_device_meta=true".into(),
+            "send_codec_meta=true".into(),
+            "send_frame_meta=true".into(),
+            "send_dummy_byte=true".into(),
             "clipboard_autosync=true".into(),
         ];
         if let Some(ref vd) = self.virtual_display {
@@ -242,6 +303,18 @@ fn find_adb_binary() -> Option<PathBuf> {
     } else {
         "adb"
     };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let candidate = parent.join(exe_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            let nested = parent.join("platform-tools").join(exe_name);
+            if nested.is_file() {
+                return Some(nested);
+            }
+        }
+    }
     if let Some(paths) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&paths) {
             let candidate = dir.join(exe_name);
@@ -256,6 +329,25 @@ fn find_adb_binary() -> Option<PathBuf> {
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+    }
+    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local_appdata)
+            .join("Android")
+            .join("Sdk")
+            .join("platform-tools")
+            .join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let candidate = PathBuf::from(home)
+            .join("Downloads")
+            .join("platform-tools")
+            .join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     None

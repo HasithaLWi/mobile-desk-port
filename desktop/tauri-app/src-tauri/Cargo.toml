@@ -1,6 +1,6 @@
 [package]
 name = "deskbridge-tauri"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 authors = ["HasithaLWi (Hasitha Wijesinghe) <Zentinova>"]
 description = "MobiDock MobileDesk Bridge — Local-first Android and Windows device bridge"
@@ -20,6 +20,7 @@ bridge-protocol = { path = "../../crates/bridge-protocol" }
 bridge-transport = { path = "../../crates/bridge-transport" }
 bridge-win-native = { path = "../../crates/bridge-win-native" }
 qrcode = "0.15"
+rfd = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2", features = [] }

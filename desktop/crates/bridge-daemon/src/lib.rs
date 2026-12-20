@@ -19,8 +19,8 @@ use bridge_protocol::{
     format_pairing_uri,
     pb::{
         control_command::Payload as CmdPayload, control_envelope::Body, BiometricAuthRequest,
-        ClipboardSync, ControlCommand, FileTransferAck, FileTransferComplete, NotificationAction,
-        RemoteInputCommand, StreamKind,
+        ClipboardSync, ControlCommand, FileTransferAck, FileTransferComplete, FileTransferOffer,
+        NotificationAction, RemoteInputCommand, StreamKind,
     },
     random_nonce_32, Channel, DeviceIdentity, Frame, InputPacket, InputPacketKind,
     AudioCodec, AudioFrameHeader, AUDIO_HEADER_LEN,
@@ -158,6 +158,8 @@ pub struct BridgeSnapshot {
     pub input_injection_errors: u64,
     pub video_frames_received: u64,
     pub decoded_video_frames: u64,
+    pub video_decode_errors: u64,
+    pub last_video_error: Option<String>,
     pub last_video_resolution: Option<String>,
     pub audio_frames_received: u64,
     pub audio_samples_buffered: usize,
@@ -167,6 +169,10 @@ pub struct BridgeSnapshot {
     pub files_verified: u64,
     pub file_bytes_received: u64,
     pub last_saved_file: Option<String>,
+    pub files_sent: u64,
+    pub file_bytes_sent: u64,
+    pub last_sent_file: Option<String>,
+    pub last_file_status: Option<String>,
     pub notifications: Vec<NotificationEntry>,
     pub last_input_summary: Option<String>,
     pub active_keymap: String,
@@ -290,6 +296,8 @@ pub struct BridgeDaemon {
     remote_input_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<RemoteInputCommand>>>,
     desktop_tx: mpsc::UnboundedSender<DesktopStreamControl>,
     desktop_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<DesktopStreamControl>>>,
+    out_file_tx: mpsc::UnboundedSender<PathBuf>,
+    out_file_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<PathBuf>>>,
 }
 
 impl BridgeDaemon {
@@ -303,6 +311,7 @@ impl BridgeDaemon {
         let (auth_tx, auth_rx) = mpsc::unbounded_channel();
         let (remote_input_tx, remote_input_rx) = mpsc::unbounded_channel();
         let (desktop_tx, desktop_rx) = mpsc::unbounded_channel();
+        let (out_file_tx, out_file_rx) = mpsc::unbounded_channel();
         let identity = Arc::new(load_or_generate_identity(config.identity_path.as_deref()));
         let host_ips = list_local_ipv4s();
         let selected_ip = host_ips
@@ -345,6 +354,8 @@ impl BridgeDaemon {
             remote_input_rx: tokio::sync::Mutex::new(Some(remote_input_rx)),
             desktop_tx,
             desktop_rx: tokio::sync::Mutex::new(Some(desktop_rx)),
+            out_file_tx,
+            out_file_rx: tokio::sync::Mutex::new(Some(out_file_rx)),
         }
     }
 
@@ -380,6 +391,15 @@ impl BridgeDaemon {
     pub fn set_desktop_stream(&self, cfg: DesktopStreamControl) -> Result<(), String> {
         self.desktop_tx
             .send(cfg)
+            .map_err(|_| "no active phone session".into())
+    }
+
+    pub fn send_file_to_phone(&self, path: PathBuf) -> Result<(), String> {
+        if !path.is_file() {
+            return Err(format!("File not found: {}", path.display()));
+        }
+        self.out_file_tx
+            .send(path)
             .map_err(|_| "no active phone session".into())
     }
 
@@ -485,6 +505,7 @@ impl BridgeDaemon {
         let mut auth_rx = self.auth_rx.lock().await.take();
         let mut remote_input_rx = self.remote_input_rx.lock().await.take();
         let mut desktop_rx = self.desktop_rx.lock().await.take();
+        let mut out_file_rx = self.out_file_rx.lock().await.take();
         let _ = self
             .run_session(
                 stream,
@@ -494,6 +515,7 @@ impl BridgeDaemon {
                 &mut auth_rx,
                 &mut remote_input_rx,
                 &mut desktop_rx,
+                &mut out_file_rx,
                 false,
                 None,
             )
@@ -576,6 +598,7 @@ impl BridgeDaemon {
         let mut auth_rx = self.auth_rx.lock().await.take();
         let mut remote_input_rx = self.remote_input_rx.lock().await.take();
         let mut desktop_rx = self.desktop_rx.lock().await.take();
+        let mut out_file_rx = self.out_file_rx.lock().await.take();
 
         loop {
             let accept_res = tokio::select! {
@@ -640,6 +663,7 @@ impl BridgeDaemon {
                     &mut auth_rx,
                     &mut remote_input_rx,
                     &mut desktop_rx,
+                    &mut out_file_rx,
                     true,
                     Some(&mut shutdown_rx),
                 )
@@ -681,13 +705,53 @@ impl BridgeDaemon {
         auth_rx: &mut Option<mpsc::UnboundedReceiver<BiometricAuthRequest>>,
         remote_input_rx: &mut Option<mpsc::UnboundedReceiver<RemoteInputCommand>>,
         desktop_rx: &mut Option<mpsc::UnboundedReceiver<DesktopStreamControl>>,
+        out_file_rx: &mut Option<mpsc::UnboundedReceiver<PathBuf>>,
         enable_host_heartbeat: bool,
         mut shutdown_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> String {
         let mut injector = default_input_injector(self.config.inject_input);
         let clipboard = default_clipboard_port(self.config.sync_clipboard);
         let mut video_shm = SharedVideoPublisher::open_default();
-        let mut video_decoder = VideoDecoder::new();
+        // Dedicated OS thread for H.264/JPEG decoding so control input & heartbeats never stall.
+        let (vid_tx, vid_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
+        let vid_slot_worker = self.video_slot.clone();
+        let vid_snap_worker = self.snapshot.clone();
+        let vid_worker = std::thread::Builder::new()
+            .name("mobidock-video-decode".into())
+            .spawn(move || {
+                let mut decoder = VideoDecoder::new();
+                let mut video_seq = 0u64;
+                while let Ok(raw) = vid_rx.recv() {
+                    match decoder.decode_payload(&raw) {
+                        Ok(Some((hdr, nv12))) => {
+                            video_seq += 1;
+                            let _ = video_shm.publish_nv12(
+                                nv12.width,
+                                nv12.height,
+                                &nv12.y_plane,
+                                &nv12.uv_plane,
+                                hdr.pts_us,
+                            );
+                            let res = format!("{}x{}", nv12.width, nv12.height);
+                            if let Ok(mut guard) = vid_slot_worker.lock() {
+                                *guard = Some((video_seq, nv12));
+                            }
+                            if let Ok(mut snap) = vid_snap_worker.try_write() {
+                                snap.decoded_video_frames += 1;
+                                snap.last_video_resolution = Some(res);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            if let Ok(mut snap) = vid_snap_worker.try_write() {
+                                snap.video_decode_errors += 1;
+                                snap.last_video_error = Some(err);
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
         let mut audio_jitter = AudioJitterBuffer::new(48_000, 1, 60);
         let mut last_clip_seq = clipboard.sequence_number();
         let mut last_written_clip: Option<String> = None;
@@ -710,8 +774,8 @@ impl BridgeDaemon {
         let mut udp_buf = [0u8; 4096];
         let mut seq = 10u32;
         let mut clip_out_seq = 1u64;
-        let mut video_seq = 0u64;
         let mut active_transfer: Option<ActiveFileTransfer> = None;
+        let mut pending_out_file: Option<(String, PathBuf, String, u64)> = None;
 
         let disconnect_reason = loop {
             tokio::select! {
@@ -893,6 +957,72 @@ impl BridgeDaemon {
                                         Err(e) => break format!("encode error ({e})"),
                                     }
                                 }
+                                Some(Body::FileAck(ack)) => {
+                                    if let Some((tid, path, file_name, size)) = pending_out_file.take() {
+                                        if tid != ack.transfer_id || !ack.accepted {
+                                            self.snapshot.write().await.last_file_status = Some(
+                                                format!("Phone rejected {file_name}: {}", ack.reason),
+                                            );
+                                        } else {
+                                            self.snapshot.write().await.last_file_status = Some(
+                                                format!("Sending {file_name} ({size} B)..."),
+                                            );
+                                            if let Ok(mut file) = fs::File::open(&path) {
+                                                use std::io::Read;
+                                                let mut buf = vec![0u8; 32 * 1024];
+                                                let mut chunk_seq = 1u32;
+                                                let mut send_ok = true;
+                                                loop {
+                                                    let n = match file.read(&mut buf) {
+                                                        Ok(0) => break,
+                                                        Ok(n) => n,
+                                                        Err(err) => {
+                                                            self.snapshot.write().await.last_file_status =
+                                                                Some(format!("Read error: {err}"));
+                                                            send_ok = false;
+                                                            break;
+                                                        }
+                                                    };
+                                                    if let Ok(data_frame) = Frame::new(
+                                                        Channel::Data,
+                                                        1,
+                                                        chunk_seq,
+                                                        buf[..n].to_vec(),
+                                                    ) {
+                                                        if write_frame(&mut stream, &data_frame).await.is_err() {
+                                                            send_ok = false;
+                                                            break;
+                                                        }
+                                                    }
+                                                    chunk_seq = chunk_seq.wrapping_add(1);
+                                                    tokio::task::yield_now().await;
+                                                }
+                                                if send_ok {
+                                                    pending_out_file = Some((tid, path, file_name, size));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Some(Body::FileComplete(done)) => {
+                                    let file_name = pending_out_file
+                                        .take()
+                                        .map(|(_, _, n, _)| n)
+                                        .unwrap_or_else(|| "file".into());
+                                    let mut snap = self.snapshot.write().await;
+                                    if done.verified {
+                                        snap.files_sent += 1;
+                                        snap.file_bytes_sent += done.bytes_received;
+                                        snap.last_sent_file = Some(file_name.clone());
+                                        snap.last_file_status = Some(format!(
+                                            "Sent {file_name} ({} B verified)",
+                                            done.bytes_received
+                                        ));
+                                    } else {
+                                        snap.last_file_status =
+                                            Some(format!("Phone verification failed for {file_name}."));
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -942,31 +1072,12 @@ impl BridgeDaemon {
                             }
                         }
                         Channel::Video => {
-                            // Decode (H.264 stateful or JPEG fallback) outside snapshot write lock.
-                            let decoded = video_decoder.decode_payload(&frame.payload);
-                            let mut resolution = None;
-                            let mut did_decode = false;
-                            if let Ok(Some((hdr, nv12))) = decoded {
-                                video_seq += 1;
-                                let _ = video_shm.publish_nv12(
-                                    nv12.width,
-                                    nv12.height,
-                                    &nv12.y_plane,
-                                    &nv12.uv_plane,
-                                    hdr.pts_us,
-                                );
-                                resolution = Some(format!("{}x{}", nv12.width, nv12.height));
-                                did_decode = true;
-                                if let Ok(mut guard) = self.video_slot.lock() {
-                                    *guard = Some((video_seq, nv12));
-                                }
+                            {
+                                let mut snap = self.snapshot.write().await;
+                                snap.video_frames_received += 1;
                             }
-                            let mut snap = self.snapshot.write().await;
-                            snap.video_frames_received += 1;
-                            if did_decode {
-                                snap.decoded_video_frames += 1;
-                                snap.last_video_resolution = resolution;
-                            }
+                            // Non-blocking enqueue to decoder thread; never stalls RemoteInput or heartbeats.
+                            let _ = vid_tx.try_send(frame.payload.to_vec());
                         }
                         Channel::Audio => {
                             let mut snap = self.snapshot.write().await;
@@ -1153,6 +1264,66 @@ impl BridgeDaemon {
                         self.snapshot.write().await.desktop_stream_active = false;
                     }
                 }
+                Some(out_path) = async {
+                    match out_file_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let path_clone = out_path.clone();
+                    let prep = tokio::task::spawn_blocking(move || -> Result<(String, u64, Vec<u8>), String> {
+                        use std::io::Read;
+                        let mut f = fs::File::open(&path_clone).map_err(|e| e.to_string())?;
+                        let mut hasher = Sha256::new();
+                        let mut buf = vec![0u8; 32 * 1024];
+                        let mut size = 0u64;
+                        loop {
+                            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                            size += n as u64;
+                        }
+                        if size == 0 {
+                            return Err("Cannot send an empty (0-byte) file.".into());
+                        }
+                        let file_name = path_clone
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .map(sanitize_file_name)
+                            .unwrap_or_else(|| "shared_file.bin".into());
+                        Ok((file_name, size, hasher.finalize().to_vec()))
+                    })
+                    .await;
+                    match prep {
+                        Ok(Ok((file_name, size, sha256))) => {
+                            let tid_bytes = random_nonce_32();
+                            let tid = format!("pc-{}", u32::from_le_bytes(tid_bytes[0..4].try_into().unwrap()));
+                            let offer = FileTransferOffer {
+                                transfer_id: tid.clone(),
+                                file_name: file_name.clone(),
+                                file_size: size,
+                                mime_type: "application/octet-stream".into(),
+                                sha256,
+                            };
+                            seq += 1;
+                            if let Ok(out) = encode_control(seq, Body::FileOffer(offer)) {
+                                if write_frame(&mut stream, &out).await.is_ok() {
+                                    pending_out_file = Some((tid, out_path, file_name.clone(), size));
+                                    self.snapshot.write().await.last_file_status =
+                                        Some(format!("Offering {file_name} to phone..."));
+                                }
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            self.snapshot.write().await.last_file_status = Some(err);
+                        }
+                        Err(err) => {
+                            self.snapshot.write().await.last_file_status = Some(err.to_string());
+                        }
+                    }
+                }
                 _ = desktop_tick.tick(), if desktop_capturer.is_some() => {
                     let next_frame = desktop_slot
                         .lock()
@@ -1167,16 +1338,23 @@ impl BridgeDaemon {
                                 desktop_cfg.max_long_side,
                             );
                             if desktop_encoder.as_ref().map(|e| (e.width(), e.height())) != Some((ew, eh)) {
-                                desktop_encoder = H264DesktopEncoder::new(
+                                match H264DesktopEncoder::new(
                                     ew,
                                     eh,
                                     desktop_cfg.fps,
                                     desktop_cfg.bitrate_bps,
-                                )
-                                .ok();
-                                desktop_last_kf = Instant::now();
-                                if let Some(ref mut enc) = desktop_encoder {
-                                    enc.force_keyframe();
+                                ) {
+                                    Ok(mut enc) => {
+                                        enc.force_keyframe();
+                                        desktop_encoder = Some(enc);
+                                        desktop_last_kf = Instant::now();
+                                    }
+                                    Err(err) => {
+                                        let mut snap = self.snapshot.write().await;
+                                        snap.last_error = Some(err);
+                                        snap.desktop_stream_active = false;
+                                        desktop_capturer = None;
+                                    }
                                 }
                             }
                             if let Some(ref mut enc) = desktop_encoder {
@@ -1206,6 +1384,10 @@ impl BridgeDaemon {
         };
 
         drop(desktop_capturer);
+        drop(vid_tx);
+        if let Some(handle) = vid_worker {
+            let _ = handle.join();
+        }
         self.snapshot.write().await.desktop_stream_active = false;
         if let Some(leftover) = active_transfer.take() {
             leftover.abort();
@@ -1223,7 +1405,7 @@ mod tests {
     async fn daemon_initializes_snapshot_and_keymap() {
         let daemon = BridgeDaemon::new(DaemonConfig::default());
         let snap = daemon.snapshot().await;
-        assert_eq!(snap.version, "0.3.0");
+        assert_eq!(snap.version, "0.4.0");
         assert_eq!(snap.control_port, DEFAULT_CONTROL_PORT);
         assert_eq!(snap.active_keymap, "Default Touch + Keyboard");
         assert!(snap.pairing_uri.starts_with("deskbridge://pair?"));

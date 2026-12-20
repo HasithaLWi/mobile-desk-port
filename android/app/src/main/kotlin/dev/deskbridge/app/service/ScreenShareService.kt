@@ -164,19 +164,52 @@ class ScreenShareService : Service() {
         quality: StreamQuality,
         handler: Handler,
     ) {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, capW, capH).apply {
+        val level = if (maxOf(capW, capH) <= 1280) {
+            MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        } else {
+            MediaCodecInfo.CodecProfileLevel.AVCLevel41
+        }
+        val baseFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, capW, capH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, quality.bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, quality.targetFps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                runCatching { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) }
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
+                runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
             }
         }
 
+        // OpenH264 decoder only supports Baseline/Main without B-frames; prefer Baseline+Level paired
+        // (required on MediaTek Helio chips), falling back if an OEM rejects explicit profile/level.
         val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val configuredBaseline = runCatching {
+            val strictFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, capW, capH).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, quality.bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, quality.targetFps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                setInteger(MediaFormat.KEY_LEVEL, level)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
+                    runCatching { setInteger(MediaFormat.KEY_PRIORITY, 0) }
+                }
+            }
+            enc.configure(strictFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }.isSuccess
+        if (!configuredBaseline) {
+            enc.reset()
+            enc.configure(baseFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
         val surf = enc.createInputSurface()
         enc.start()
 

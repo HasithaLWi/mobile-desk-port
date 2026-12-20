@@ -2,8 +2,12 @@ package dev.deskbridge.app.net
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import dev.deskbridge.app.media.CameraStreamer
 import dev.deskbridge.app.media.MicStreamer
@@ -18,6 +22,7 @@ import dev.deskbridge.protocol.InputPacketKind
 import dev.deskbridge.protocol.proto.ControlEnvelope
 import dev.deskbridge.protocol.proto.FileTransferAck
 import dev.deskbridge.protocol.proto.FileTransferComplete
+import dev.deskbridge.protocol.proto.FileTransferOffer
 import dev.deskbridge.protocol.proto.StreamKind
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +38,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -88,7 +95,9 @@ object BridgeSessionManager {
     private var appContext: Context? = null
     @Volatile
     private var lastClipboardText: String? = null
-    private var videoQueue = CoroutineChannel<ByteArray>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private var videoQueue = CoroutineChannel<ByteArray>(capacity = 32, onBufferOverflow = BufferOverflow.SUSPEND)
+    @Volatile
+    private var videoAwaitingKeyframe = false
     private var audioQueue = CoroutineChannel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private var udpQueue = CoroutineChannel<Pair<Channel, InputPacket>>(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -96,6 +105,21 @@ object BridgeSessionManager {
     private var pendingFileAck: CompletableDeferred<FileTransferAck>? = null
     @Volatile
     private var pendingFileComplete: CompletableDeferred<FileTransferComplete>? = null
+
+    private class IncomingFileState(
+        val transferId: String,
+        val safeName: String,
+        val expectedSize: Long,
+        val expectedSha256: ByteArray,
+        val mimeType: String,
+        val tempFile: File,
+        val output: FileOutputStream,
+        val hasher: MessageDigest = MessageDigest.getInstance("SHA-256"),
+        var receivedBytes: Long = 0L,
+    )
+
+    @Volatile
+    private var incomingFile: IncomingFileState? = null
 
     @Volatile
     var desktopVideoListener: ((ByteArray) -> Unit)? = null
@@ -237,6 +261,7 @@ object BridgeSessionManager {
         pendingFileAck = null
         pendingFileComplete?.cancel()
         pendingFileComplete = null
+        abortIncomingFile()
 
         stopWebcam()
         stopMic()
@@ -246,7 +271,8 @@ object BridgeSessionManager {
     }
 
     private fun startSessionWorkers(active: BridgeClient) {
-        videoQueue = CoroutineChannel(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        videoQueue = CoroutineChannel(capacity = 32, onBufferOverflow = BufferOverflow.SUSPEND)
+        videoAwaitingKeyframe = false
         audioQueue = CoroutineChannel(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         udpQueue = CoroutineChannel(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -299,12 +325,19 @@ object BridgeSessionManager {
                         desktopVideoListener?.invoke(wireFrame.payload)
                         continue
                     }
+                    if (wireFrame.header.channel == Channel.DATA) {
+                        handleIncomingFileChunk(active, wireFrame.payload)
+                        continue
+                    }
                     if (wireFrame.header.channel != Channel.CONTROL) continue
                     val env = ControlEnvelope.ADAPTER.decode(wireFrame.payload)
                     val pingTs = env.command?.ping_timestamp_us
                     if (pingTs != null && pingTs != 0L) {
                         runCatching { active.sendPong(pingTs) }
                         continue
+                    }
+                    env.file_offer?.let { offer ->
+                        handleIncomingFileOffer(active, offer)
                     }
                     env.file_ack?.let { ack ->
                         pendingFileAck?.complete(ack)
@@ -563,7 +596,22 @@ object BridgeSessionManager {
 
     fun sendVideoFrame(payload: ByteArray) {
         if (client == null) return
-        videoQueue.trySend(payload)
+        // Apply GOP-safe queueing only to H.264 (codec id 1); JPEG frames are independent.
+        val isH264 = payload.size > 1 && payload[0].toInt() == 1
+        if (isH264) {
+            val isKeyframe = payload[1].toInt() == 1
+            if (videoAwaitingKeyframe) {
+                if (!isKeyframe) return
+                videoAwaitingKeyframe = false
+            }
+            val sent = videoQueue.trySend(payload)
+            if (sent.isFailure && !isKeyframe) {
+                videoAwaitingKeyframe = true
+            }
+        } else {
+            videoAwaitingKeyframe = false
+            videoQueue.trySend(payload)
+        }
     }
 
     private fun sendAudioFrame(payload: ByteArray) {
@@ -703,6 +751,122 @@ object BridgeSessionManager {
                 pendingFileComplete = null
             }
         }
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val leaf = raw.replace('\\', '/').substringAfterLast('/')
+        val cleaned = leaf.map { ch ->
+            when (ch) {
+                '<', '>', ':', '"', '/', '\\', '|', '?', '*', '\u0000' -> '_'
+                else -> ch
+            }
+        }.joinToString("").trim().trim('.')
+        return cleaned.ifBlank { "shared_file.bin" }
+    }
+
+    private fun abortIncomingFile() {
+        val prev = incomingFile ?: return
+        incomingFile = null
+        runCatching { prev.output.close() }
+        runCatching { prev.tempFile.delete() }
+    }
+
+    private fun handleIncomingFileOffer(active: BridgeClient, offer: FileTransferOffer) {
+        val ctx = appContext
+        if (ctx == null) {
+            runCatching { active.sendFileAck(offer.transfer_id, false, "app context unavailable") }
+            return
+        }
+        abortIncomingFile()
+        runCatching {
+            val safeName = sanitizeFileName(offer.file_name)
+            val temp = File(ctx.cacheDir, "mobidock_in_${System.currentTimeMillis()}.part")
+            val fos = FileOutputStream(temp)
+            incomingFile = IncomingFileState(
+                transferId = offer.transfer_id,
+                safeName = safeName,
+                expectedSize = offer.file_size,
+                expectedSha256 = offer.sha256.toByteArray(),
+                mimeType = offer.mime_type.ifBlank { "application/octet-stream" },
+                tempFile = temp,
+                output = fos,
+            )
+            active.sendFileAck(offer.transfer_id, true, "ok")
+            _state.value = _state.value.copy(status = "Receiving $safeName from PC...")
+        }.onFailure { err ->
+            abortIncomingFile()
+            CrashLogStore.recordError("FileReceive", "Offer error: ${err.message}", err)
+            runCatching { active.sendFileAck(offer.transfer_id, false, err.message ?: "error") }
+        }
+    }
+
+    private fun handleIncomingFileChunk(active: BridgeClient, chunk: ByteArray) {
+        val inc = incomingFile ?: return
+        runCatching {
+            inc.output.write(chunk)
+            inc.hasher.update(chunk)
+            inc.receivedBytes += chunk.size.toLong()
+            if (inc.receivedBytes >= inc.expectedSize) {
+                incomingFile = null
+                inc.output.flush()
+                inc.output.close()
+                val digest = inc.hasher.finalizeDigestCompat()
+                val verified = inc.receivedBytes == inc.expectedSize &&
+                    digest.contentEquals(inc.expectedSha256)
+                if (verified) {
+                    val savedLabel = persistReceivedFile(inc.tempFile, inc.safeName, inc.mimeType)
+                    _state.value = _state.value.copy(
+                        status = "Saved ${inc.safeName} ($savedLabel)",
+                    )
+                } else {
+                    _state.value = _state.value.copy(
+                        status = "File verification failed for ${inc.safeName}",
+                    )
+                }
+                runCatching { inc.tempFile.delete() }
+                active.sendFileComplete(inc.transferId, verified, inc.receivedBytes, digest)
+            }
+        }.onFailure { err ->
+            abortIncomingFile()
+            CrashLogStore.recordError("FileReceive", "Receive error: ${err.message}", err)
+            _state.value = _state.value.copy(status = "File receive failed: ${err.message}")
+            runCatching {
+                active.sendFileComplete(inc.transferId, false, inc.receivedBytes, ByteArray(0))
+            }
+        }
+    }
+
+    private fun MessageDigest.finalizeDigestCompat(): ByteArray = this.digest()
+
+    private fun persistReceivedFile(temp: File, safeName: String, mimeType: String): String {
+        val ctx = appContext ?: return "cache"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = ctx.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/MobiDock")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { out ->
+                    temp.inputStream().use { input -> input.copyTo(out) }
+                }
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                resolver.update(uri, doneValues, null, null)
+                return "Downloads/MobiDock"
+            }
+        }
+        val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), "MobiDock")
+        dir.mkdirs()
+        val dest = File(dir, safeName)
+        temp.inputStream().use { input ->
+            FileOutputStream(dest).use { out -> input.copyTo(out) }
+        }
+        return dest.parent ?: "Downloads/MobiDock"
     }
 
     private fun resolveFileName(context: Context, uri: Uri): String? = runCatching {

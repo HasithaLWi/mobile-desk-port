@@ -77,12 +77,15 @@ mod imp {
         slot: CapturedFrameSlot,
         seq: Arc<AtomicU64>,
         started: Instant,
+        min_interval: Duration,
     }
 
     struct CaptureHandler {
         slot: CapturedFrameSlot,
         seq: Arc<AtomicU64>,
         started: Instant,
+        min_interval: Duration,
+        last_push: Instant,
     }
 
     impl GraphicsCaptureApiHandler for CaptureHandler {
@@ -90,10 +93,13 @@ mod imp {
         type Error = Box<dyn std::error::Error + Send + Sync>;
 
         fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            let min_interval = ctx.flags.min_interval;
             Ok(Self {
                 slot: ctx.flags.slot,
                 seq: ctx.flags.seq,
                 started: ctx.flags.started,
+                min_interval,
+                last_push: Instant::now() - min_interval,
             })
         }
 
@@ -102,6 +108,10 @@ mod imp {
             frame: &mut Frame,
             _capture_control: InternalCaptureControl,
         ) -> Result<(), Self::Error> {
+            if self.last_push.elapsed() < self.min_interval {
+                return Ok(());
+            }
+            self.last_push = Instant::now();
             let width = frame.width();
             let height = frame.height();
             let mut buffer = frame.buffer()?;
@@ -149,13 +159,16 @@ mod imp {
                 slot,
                 seq: Arc::new(AtomicU64::new(0)),
                 started: Instant::now(),
+                min_interval: Duration::from_millis(min_interval_ms),
             };
+            // Use Default for MinimumUpdateIntervalSettings because Win10 19045 rejects Custom
+            // (MinUpdateInterval requires Win11 22H2+); throttle inside on_frame_arrived instead.
             let settings = Settings::new(
                 monitor,
                 CursorCaptureSettings::WithCursor,
                 DrawBorderSettings::Default,
                 SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Custom(Duration::from_millis(min_interval_ms)),
+                MinimumUpdateIntervalSettings::Default,
                 DirtyRegionSettings::Default,
                 ColorFormat::Rgba8,
                 flags,

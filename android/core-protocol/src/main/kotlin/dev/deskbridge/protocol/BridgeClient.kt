@@ -7,6 +7,7 @@ import dev.deskbridge.protocol.proto.ControlCommand
 import dev.deskbridge.protocol.proto.ControlEnvelope
 import dev.deskbridge.protocol.proto.DeviceHello
 import dev.deskbridge.protocol.proto.DevicePlatform
+import dev.deskbridge.protocol.proto.FileTransferAck
 import dev.deskbridge.protocol.proto.FileTransferComplete
 import dev.deskbridge.protocol.proto.FileTransferOffer
 import dev.deskbridge.protocol.proto.NotificationEvent
@@ -186,6 +187,41 @@ class BridgeClient(
                     file_name = fileName,
                     file_size = fileSize,
                     mime_type = mimeType,
+                    sha256 = sha256.toByteString(),
+                ),
+            ),
+        )
+    }
+
+    fun sendFileAck(
+        transferId: String,
+        accepted: Boolean,
+        reason: String = "ok",
+    ) {
+        sendControl(
+            ControlEnvelope(
+                file_ack = FileTransferAck(
+                    transfer_id = transferId,
+                    accepted = accepted,
+                    resume_offset = 0L,
+                    reason = reason,
+                ),
+            ),
+        )
+    }
+
+    fun sendFileComplete(
+        transferId: String,
+        verified: Boolean,
+        bytesReceived: Long,
+        sha256: ByteArray,
+    ) {
+        sendControl(
+            ControlEnvelope(
+                file_complete = FileTransferComplete(
+                    transfer_id = transferId,
+                    verified = verified,
+                    bytes_received = bytesReceived,
                     sha256 = sha256.toByteString(),
                 ),
             ),

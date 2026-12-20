@@ -112,6 +112,95 @@ pub fn encode_uhid_destroy(id: u16) -> [u8; 3] {
     [ScrcpyMsgType::UhidDestroy as u8, id_be[0], id_be[1]]
 }
 
+/// Encodes `SC_CONTROL_MSG_TYPE_INJECT_TEXT` (type 1, big-endian length-prefixed UTF-8).
+pub fn encode_inject_text(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(300);
+    let mut out = Vec::with_capacity(5 + len);
+    out.push(ScrcpyMsgType::InjectText as u8);
+    out.extend_from_slice(&(len as u32).to_be_bytes());
+    out.extend_from_slice(&bytes[..len]);
+    out
+}
+
+/// Encodes `SC_CONTROL_MSG_TYPE_INJECT_SCROLL_EVENT` (type 3, 21 bytes big-endian).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_inject_scroll_event(
+    x: i32,
+    y: i32,
+    screen_w: u16,
+    screen_h: u16,
+    hscroll: i16,
+    vscroll: i16,
+    buttons: u32,
+) -> [u8; 21] {
+    let mut out = [0u8; 21];
+    out[0] = ScrcpyMsgType::InjectScrollEvent as u8;
+    out[1..5].copy_from_slice(&x.to_be_bytes());
+    out[5..9].copy_from_slice(&y.to_be_bytes());
+    out[9..11].copy_from_slice(&screen_w.to_be_bytes());
+    out[11..13].copy_from_slice(&screen_h.to_be_bytes());
+    out[13..15].copy_from_slice(&hscroll.to_be_bytes());
+    out[15..17].copy_from_slice(&vscroll.to_be_bytes());
+    out[17..21].copy_from_slice(&buttons.to_be_bytes());
+    out
+}
+
+/// Converts a shared MobiDock `RemoteInputCommand` into one or two `scrcpy 3.x` binary control packets.
+pub fn remote_input_to_scrcpy_packets(
+    cmd: &bridge_protocol::pb::RemoteInputCommand,
+    screen_w: u16,
+    screen_h: u16,
+) -> Vec<Vec<u8>> {
+    use bridge_protocol::pb::RemoteInputKind;
+    let sw = screen_w.max(1);
+    let sh = screen_h.max(1);
+    let px = (cmd.x.clamp(0.0, 1.0) * sw as f32).round() as i32;
+    let py = (cmd.y.clamp(0.0, 1.0) * sh as f32).round() as i32;
+    let pointer_id = u64::MAX - 1; // POINTER_ID_GENERIC_FINGER
+
+    match RemoteInputKind::try_from(cmd.kind).unwrap_or(RemoteInputKind::RemoteInputUnspecified) {
+        RemoteInputKind::RemoteInputDown => {
+            vec![encode_inject_touch_event(0, pointer_id, px, py, sw, sh, 0xFFFF, 1, 1).to_vec()]
+        }
+        RemoteInputKind::RemoteInputMove => {
+            vec![encode_inject_touch_event(2, pointer_id, px, py, sw, sh, 0xFFFF, 0, 1).to_vec()]
+        }
+        RemoteInputKind::RemoteInputUp => {
+            vec![encode_inject_touch_event(1, pointer_id, px, py, sw, sh, 0, 1, 0).to_vec()]
+        }
+        RemoteInputKind::RemoteInputTap => vec![
+            encode_inject_touch_event(0, pointer_id, px, py, sw, sh, 0xFFFF, 1, 1).to_vec(),
+            encode_inject_touch_event(1, pointer_id, px, py, sw, sh, 0, 1, 0).to_vec(),
+        ],
+        RemoteInputKind::RemoteInputScroll => {
+            let hs = (cmd.dx * 16.0).clamp(-16.0, 16.0) as i16;
+            let vs = (cmd.dy * 16.0).clamp(-16.0, 16.0) as i16;
+            vec![encode_inject_scroll_event(px, py, sw, sh, hs, vs, 0).to_vec()]
+        }
+        RemoteInputKind::RemoteInputText if !cmd.text.is_empty() => {
+            vec![encode_inject_text(&cmd.text)]
+        }
+        RemoteInputKind::RemoteInputBack => vec![
+            encode_inject_keycode(0, 4, 0, 0).to_vec(),
+            encode_inject_keycode(1, 4, 0, 0).to_vec(),
+        ],
+        RemoteInputKind::RemoteInputHome => vec![
+            encode_inject_keycode(0, 3, 0, 0).to_vec(),
+            encode_inject_keycode(1, 3, 0, 0).to_vec(),
+        ],
+        RemoteInputKind::RemoteInputRecents => vec![
+            encode_inject_keycode(0, 187, 0, 0).to_vec(),
+            encode_inject_keycode(1, 187, 0, 0).to_vec(),
+        ],
+        RemoteInputKind::RemoteInputKey => vec![
+            encode_inject_keycode(0, cmd.keycode as i32, 0, 0).to_vec(),
+            encode_inject_keycode(1, cmd.keycode as i32, 0, 0).to_vec(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// Encodes `SC_CONTROL_MSG_TYPE_INJECT_KEYCODE` (type 0, big-endian).
 pub fn encode_inject_keycode(action: u8, keycode: i32, repeat: i32, metastate: i32) -> [u8; 14] {
     let mut out = [0u8; 14];
@@ -253,5 +342,26 @@ mod tests {
         assert_eq!(nalus[1].h264_type, 8);
         assert_eq!(nalus[2].h264_type, 5);
         assert!(nalus.iter().all(|n| n.is_keyframe_or_param()));
+    }
+
+    #[test]
+    fn encodes_text_scroll_and_translates_remote_input() {
+        let txt = encode_inject_text("hi!");
+        assert_eq!(txt[0], 1);
+        assert_eq!(&txt[1..5], &3u32.to_be_bytes());
+        assert_eq!(&txt[5..], b"hi!");
+
+        let scr = encode_inject_scroll_event(100, 200, 720, 1600, 0, 16, 0);
+        assert_eq!(scr[0], 3);
+        assert_eq!(scr.len(), 21);
+
+        let cmd = bridge_protocol::pb::RemoteInputCommand {
+            kind: bridge_protocol::pb::RemoteInputKind::RemoteInputBack as i32,
+            ..Default::default()
+        };
+        let pkts = remote_input_to_scrcpy_packets(&cmd, 720, 1600);
+        assert_eq!(pkts.len(), 2);
+        assert_eq!(pkts[0][0], 0);
+        assert_eq!(&pkts[0][2..6], &4i32.to_be_bytes());
     }
 }
