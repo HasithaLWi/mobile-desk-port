@@ -6,17 +6,29 @@ import android.provider.OpenableColumns
 import dev.deskbridge.app.media.CameraStreamer
 import dev.deskbridge.app.media.MicStreamer
 import dev.deskbridge.app.media.SensorStreamer
+import dev.deskbridge.app.util.CrashLogStore
 import dev.deskbridge.protocol.BridgeClient
 import dev.deskbridge.protocol.Channel
+import dev.deskbridge.protocol.DeviceIdentity
 import dev.deskbridge.protocol.InputPacket
 import dev.deskbridge.protocol.InputPacketKind
+import dev.deskbridge.protocol.proto.FileTransferAck
+import dev.deskbridge.protocol.proto.FileTransferComplete
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel as CoroutineChannel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -44,15 +56,38 @@ data class SessionUiState(
 )
 
 /**
- * Shared session coordinator keeping networking, Camera2, AudioRecord, and sensors off the main thread.
+ * Shared session coordinator keeping networking, Camera2, AudioRecord, sensors, and file I/O
+ * off the main thread with bounded queues, full-duplex control reading, and heartbeat detection.
  */
 object BridgeSessionManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(SessionUiState())
     val state: StateFlow<SessionUiState> = _state.asStateFlow()
 
+    private val cachedIdentity: DeviceIdentity by lazy { DeviceIdentity.generate() }
+    private val deviceId: String = "android-${UUID.randomUUID().toString().take(8)}"
+
     @Volatile
     private var client: BridgeClient? = null
+    @Volatile
+    private var lastActivityMs: Long = 0L
+
+    private var connectJob: Job? = null
+    private var readerJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var videoSenderJob: Job? = null
+    private var audioSenderJob: Job? = null
+    private var udpSenderJob: Job? = null
+
+    private var videoQueue = CoroutineChannel<ByteArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private var audioQueue = CoroutineChannel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private var udpQueue = CoroutineChannel<Pair<Channel, InputPacket>>(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    @Volatile
+    private var pendingFileAck: CompletableDeferred<FileTransferAck>? = null
+    @Volatile
+    private var pendingFileComplete: CompletableDeferred<FileTransferComplete>? = null
+
     private var cameraStreamer: CameraStreamer? = null
     private var micStreamer: MicStreamer? = null
     private var sensorStreamer: SensorStreamer? = null
@@ -70,52 +105,219 @@ object BridgeSessionManager {
         pairingToken: String,
         deviceName: String,
     ) {
-        if (_state.value.connecting) return
-        _state.value = _state.value.copy(connecting = true, status = "Pairing with $host...")
-        scope.launch {
+        val cleanHost = host.trim()
+        val cleanToken = pairingToken.trim()
+        connectJob?.cancel()
+        _state.value = _state.value.copy(
+            connecting = true,
+            status = "Pairing with $cleanHost...",
+        )
+        connectJob = scope.launch {
+            val startedAt = System.currentTimeMillis()
+            var newClient: BridgeClient? = null
             runCatching {
                 disconnectInternal()
-                val newClient = BridgeClient(
-                    deviceId = "android-${UUID.randomUUID().toString().take(8)}",
+                newClient = BridgeClient(
+                    deviceId = deviceId,
                     deviceName = deviceName,
+                    identity = cachedIdentity,
                 )
-                val paired = newClient.connectAndPair(
-                    host = host.trim(),
+                val paired = newClient!!.connectAndPair(
+                    host = cleanHost,
                     controlPort = controlPort,
                     udpPort = udpPort,
-                    pairingToken = pairingToken.trim(),
+                    pairingToken = cleanToken,
+                    timeoutMs = 5_000,
+                    connectTimeoutMs = 5_000,
+                    readTimeoutAfterPairMs = 0,
                 )
+                val elapsedMs = System.currentTimeMillis() - startedAt
                 client = newClient
+                lastActivityMs = System.currentTimeMillis()
+                startSessionWorkers(newClient!!)
                 _state.value = SessionUiState(
                     connected = true,
                     hostName = paired.hostDeviceName,
                     sasCode = paired.sasCode,
                     cameraFront = _state.value.cameraFront,
-                    status = "Paired with ${paired.hostDeviceName} (Verify ${paired.sasCode})",
+                    status = "Paired with ${paired.hostDeviceName} (Verify ${paired.sasCode} · ${elapsedMs}ms)",
                 )
             }.onFailure { err ->
+                runCatching { newClient?.close() }
                 disconnectInternal()
+                if (err is kotlinx.coroutines.CancellationException) return@onFailure
+                val msg = "Connection failed: ${err.message ?: err::class.java.simpleName}"
+                CrashLogStore.recordError("Pairing", msg, err)
                 _state.value = SessionUiState(
                     connected = false,
-                    status = "Connection failed: ${err.message}",
+                    cameraFront = _state.value.cameraFront,
+                    status = msg,
                 )
             }
         }
     }
 
-    fun disconnect() {
+    fun cancelConnect() {
+        connectJob?.cancel()
+        connectJob = null
         scope.launch {
             disconnectInternal()
-            _state.value = SessionUiState(status = "Disconnected")
+            _state.value = SessionUiState(
+                cameraFront = _state.value.cameraFront,
+                status = "Pairing cancelled.",
+            )
         }
     }
 
+    fun disconnect() {
+        connectJob?.cancel()
+        connectJob = null
+        scope.launch {
+            disconnectInternal()
+            _state.value = SessionUiState(
+                cameraFront = _state.value.cameraFront,
+                status = "Disconnected",
+            )
+        }
+    }
+
+    private fun handleRemoteDisconnect(reason: String) {
+        if (client == null && !_state.value.connected) return
+        disconnectInternal()
+        CrashLogStore.recordError("Session", reason)
+        _state.value = SessionUiState(
+            connected = false,
+            cameraFront = _state.value.cameraFront,
+            status = "$reason — tap to reconnect",
+        )
+    }
+
     private fun disconnectInternal() {
+        readerJob?.cancel()
+        readerJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        videoSenderJob?.cancel()
+        videoSenderJob = null
+        audioSenderJob?.cancel()
+        audioSenderJob = null
+        udpSenderJob?.cancel()
+        udpSenderJob = null
+        pendingFileAck?.cancel()
+        pendingFileAck = null
+        pendingFileComplete?.cancel()
+        pendingFileComplete = null
+
         stopWebcam()
         stopMic()
         stopSensors()
-        client?.close()
+        runCatching { client?.close() }
         client = null
+    }
+
+    private fun startSessionWorkers(active: BridgeClient) {
+        videoQueue = CoroutineChannel(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        audioQueue = CoroutineChannel(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        udpQueue = CoroutineChannel(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+        videoSenderJob = scope.launch {
+            for (payload in videoQueue) {
+                if (client !== active) break
+                val seq = videoSeq.getAndIncrement().toUInt()
+                runCatching {
+                    active.sendRawTcpFrame(Channel.VIDEO, 1, seq, payload)
+                }.onFailure { err ->
+                    handleRemoteDisconnect("Video send failed: ${err.message}")
+                    break
+                }
+            }
+        }
+
+        audioSenderJob = scope.launch {
+            for (payload in audioQueue) {
+                if (client !== active) break
+                val seq = audioSeq.getAndIncrement().toUInt()
+                runCatching {
+                    active.sendRawTcpFrame(Channel.AUDIO, 2, seq, payload)
+                }.onFailure { err ->
+                    handleRemoteDisconnect("Audio send failed: ${err.message}")
+                    break
+                }
+            }
+        }
+
+        udpSenderJob = scope.launch {
+            for ((channel, pkt) in udpQueue) {
+                if (client !== active) break
+                val seq = if (channel == Channel.SENSORS) {
+                    sensorSeq.getAndIncrement().toUInt()
+                } else {
+                    inputSeq.getAndIncrement().toUInt()
+                }
+                runCatching { active.sendInputUdp(channel, seq, pkt) }
+            }
+        }
+
+        readerJob = scope.launch {
+            runCatching {
+                while (isActive && client === active) {
+                    val env = active.readControlEnvelope()
+                    lastActivityMs = System.currentTimeMillis()
+                    val pingTs = env.command?.ping_timestamp_us
+                    if (pingTs != null && pingTs != 0L) {
+                        runCatching { active.sendPong(pingTs) }
+                        continue
+                    }
+                    env.file_ack?.let { ack ->
+                        pendingFileAck?.complete(ack)
+                    }
+                    env.file_complete?.let { done ->
+                        pendingFileComplete?.complete(done)
+                    }
+                    env.auth_request?.let { req ->
+                        _state.value = _state.value.copy(
+                            pendingAuth = PendingBiometricRequest(
+                                requestId = req.request_id,
+                                actionLabel = req.action_label.ifBlank { "Approve PC action" },
+                                challenge = req.challenge.toByteArray(),
+                            ),
+                            status = "PC requested screen-lock approval.",
+                        )
+                    }
+                    env.clipboard?.let { clip ->
+                        val preview = clip.data_.utf8().take(60)
+                        _state.value = _state.value.copy(
+                            status = "Clipboard received from PC (${preview.length} chars)",
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (client === active) {
+                    handleRemoteDisconnect("PC disconnected (${err.message ?: "closed"})")
+                }
+            }
+        }
+
+        heartbeatJob = scope.launch {
+            while (isActive && client === active) {
+                delay(4_000L)
+                val idleMs = System.currentTimeMillis() - lastActivityMs
+                if (idleMs > 15_000L) {
+                    handleRemoteDisconnect("PC connection timed out")
+                    break
+                }
+                if (idleMs >= 5_000L) {
+                    runCatching { active.sendPing() }.onFailure { err ->
+                        handleRemoteDisconnect("PC connection lost (${err.message})")
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    fun setCameraFront(front: Boolean) {
+        _state.value = _state.value.copy(cameraFront = front)
     }
 
     fun reportScreenShareState(active: Boolean, message: String) {
@@ -224,7 +426,7 @@ object BridgeSessionManager {
         }
     }
 
-    fun queueLocalBiometricTest(actionLabel: String = "Local biometric verification check") {
+    fun queueLocalBiometricTest(actionLabel: String = "Verify your identity on MobiDock") {
         _state.value = _state.value.copy(
             pendingAuth = PendingBiometricRequest(
                 requestId = "local-${System.currentTimeMillis()}",
@@ -238,9 +440,9 @@ object BridgeSessionManager {
         val pending = _state.value.pendingAuth ?: return
         _state.value = _state.value.copy(pendingAuth = null)
         val active = client
-        if (active == null) {
+        if (active == null || pending.requestId.startsWith("local-")) {
             _state.value = _state.value.copy(
-                status = if (approved) "Fingerprint verified locally." else "Fingerprint denied: $errorMessage",
+                status = if (approved) "Screen lock verified." else "Verification cancelled: $errorMessage",
             )
             return
         }
@@ -249,44 +451,33 @@ object BridgeSessionManager {
                 val sig = if (approved) active.signWithIdentity(pending.challenge) else ByteArray(0)
                 active.sendBiometricAuthResponse(pending.requestId, approved, sig, errorMessage)
                 _state.value = _state.value.copy(
-                    status = if (approved) "Approved PC action with fingerprint." else "Denied PC action.",
+                    status = if (approved) "Approved PC action." else "Denied PC action.",
                 )
             }.onFailure { err ->
+                CrashLogStore.recordError("ScreenLock", "Approval send error: ${err.message}", err)
                 _state.value = _state.value.copy(status = "Approval send error: ${err.message}")
             }
         }
     }
 
     fun sendVideoFrame(payload: ByteArray) {
-        val active = client ?: return
-        val seq = videoSeq.getAndIncrement().toUInt()
-        scope.launch {
-            runCatching { active.sendRawTcpFrame(Channel.VIDEO, 1, seq, payload) }
-        }
+        if (client == null) return
+        videoQueue.trySend(payload)
     }
 
     private fun sendAudioFrame(payload: ByteArray) {
-        val active = client ?: return
-        val seq = audioSeq.getAndIncrement().toUInt()
-        scope.launch {
-            runCatching { active.sendRawTcpFrame(Channel.AUDIO, 2, seq, payload) }
-        }
+        if (client == null) return
+        audioQueue.trySend(payload)
     }
 
     private fun sendSensorSample(packet: InputPacket) {
-        val active = client ?: return
-        val seq = sensorSeq.getAndIncrement().toUInt()
-        scope.launch {
-            runCatching { active.sendInputUdp(Channel.SENSORS, seq, packet) }
-        }
+        if (client == null) return
+        udpQueue.trySend(Channel.SENSORS to packet)
     }
 
     fun sendInput(packet: InputPacket) {
-        val active = client ?: return
-        val seq = inputSeq.getAndIncrement().toUInt()
-        scope.launch {
-            runCatching { active.sendInputUdp(Channel.INPUT, seq, packet) }
-        }
+        if (client == null) return
+        udpQueue.trySend(Channel.INPUT to packet)
     }
 
     fun tapKey(vkCode: UInt) {
@@ -295,13 +486,17 @@ object BridgeSessionManager {
     }
 
     fun sendClipboard(text: String) {
-        val active = client ?: return
+        val active = client ?: run {
+            _state.value = _state.value.copy(status = "Connect to your PC before sending clipboard.")
+            return
+        }
         val seq = clipboardSeq.getAndIncrement()
         scope.launch {
             runCatching {
                 active.sendClipboardText(text, seq)
                 _state.value = _state.value.copy(status = "Clipboard sent (${text.length} chars)")
             }.onFailure { err ->
+                CrashLogStore.recordError("Clipboard", "Clipboard send failed: ${err.message}", err)
                 _state.value = _state.value.copy(status = "Clipboard error: ${err.message}")
             }
         }
@@ -344,31 +539,72 @@ object BridgeSessionManager {
                 val resolver = context.contentResolver
                 val fileName = resolveFileName(context, uri) ?: "shared_file.bin"
                 val mime = resolver.getType(uri) ?: "application/octet-stream"
-                val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("Unable to read selected file")
-                val result = active.sendFile(
-                    transferId = UUID.randomUUID().toString(),
-                    fileName = fileName,
-                    data = bytes,
-                    mimeType = mime,
-                )
+                _state.value = _state.value.copy(status = "Preparing $fileName...")
+
+                // Pass 1: stream SHA-256 + exact byte length without loading the whole file into RAM.
+                val md = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(32 * 1024)
+                var totalSize = 0L
+                resolver.openInputStream(uri)?.use { input ->
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        md.update(buf, 0, read)
+                        totalSize += read.toLong()
+                    }
+                } ?: error("Unable to read selected file")
+                check(totalSize > 0L) { "Selected file is empty (0 bytes)." }
+                val digest = md.digest()
+
+                val ackDeferred = CompletableDeferred<FileTransferAck>()
+                val doneDeferred = CompletableDeferred<FileTransferComplete>()
+                pendingFileAck = ackDeferred
+                pendingFileComplete = doneDeferred
+
+                val transferId = UUID.randomUUID().toString()
+                active.sendFileOffer(transferId, fileName, totalSize, digest, mime)
+                val ack = withTimeout(10_000L) { ackDeferred.await() }
+                check(ack.accepted && ack.transfer_id == transferId) {
+                    "PC rejected file: ${ack.reason}"
+                }
+
+                // Pass 2: stream 32 KiB chunks directly from InputStream.
+                _state.value = _state.value.copy(status = "Sending $fileName ($totalSize bytes)...")
+                var chunkSeq = 1u
+                resolver.openInputStream(uri)?.use { input ->
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+                        active.sendRawTcpFrame(Channel.DATA, 1, chunkSeq, chunk)
+                        chunkSeq += 1u
+                    }
+                } ?: error("Unable to re-open selected file")
+
+                val result = withTimeout(15_000L) { doneDeferred.await() }
+                check(result.verified) { "PC SHA-256 check failed" }
                 _state.value = _state.value.copy(
                     status = "Sent $fileName (${result.bytes_received} bytes)",
                 )
             }.onFailure { err ->
-                _state.value = _state.value.copy(status = "File send failed: ${err.message}")
+                val msg = "File send failed: ${err.message ?: err::class.java.simpleName}"
+                CrashLogStore.recordError("FileSend", msg, err)
+                _state.value = _state.value.copy(status = msg)
+            }.also {
+                pendingFileAck = null
+                pendingFileComplete = null
             }
         }
     }
 
-    private fun resolveFileName(context: Context, uri: Uri): String? {
+    private fun resolveFileName(context: Context, uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) return cursor.getString(idx)
+                    if (idx >= 0) return@runCatching cursor.getString(idx)
                 }
-            }
-        return uri.lastPathSegment
-    }
+                null
+            } ?: uri.lastPathSegment
+    }.getOrNull() ?: uri.lastPathSegment
 }

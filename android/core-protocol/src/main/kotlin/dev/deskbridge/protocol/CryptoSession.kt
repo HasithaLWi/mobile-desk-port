@@ -85,10 +85,10 @@ class EphemeralExchange {
     }
 
     companion object {
-        private fun p256Params(): ECParameterSpec {
+        private val P256_PARAMS: ECParameterSpec by lazy {
             val params = AlgorithmParameters.getInstance("EC")
             params.init(ECGenParameterSpec("secp256r1"))
-            return params.getParameterSpec(ECParameterSpec::class.java)
+            params.getParameterSpec(ECParameterSpec::class.java)
         }
 
         private fun encodeUncompressedPoint(pub: ECPublicKey): ByteArray {
@@ -103,7 +103,7 @@ class EphemeralExchange {
             }
             val x = BigInteger(1, sec1.copyOfRange(1, 33))
             val y = BigInteger(1, sec1.copyOfRange(33, 65))
-            val spec = ECPublicKeySpec(ECPoint(x, y), p256Params())
+            val spec = ECPublicKeySpec(ECPoint(x, y), P256_PARAMS)
             return KeyFactory.getInstance("EC").generatePublic(spec) as ECPublicKey
         }
 

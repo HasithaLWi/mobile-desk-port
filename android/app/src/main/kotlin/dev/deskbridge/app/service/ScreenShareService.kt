@@ -20,7 +20,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import androidx.core.content.IntentCompat
 import dev.deskbridge.app.net.BridgeSessionManager
+import dev.deskbridge.app.util.CrashLogStore
 import dev.deskbridge.protocol.VideoCodec
 import dev.deskbridge.protocol.VideoFrameHeader
 import java.io.ByteArrayOutputStream
@@ -29,6 +31,7 @@ import java.io.ByteArrayOutputStream
  * In-app screen sharing over Wi-Fi using Android `MediaProjection`.
  * Follows Android 14-16 strict rules: `startForeground(MEDIA_PROJECTION)` FIRST,
  * then `getMediaProjection`, then `registerCallback`, then `createVirtualDisplay`.
+ * All platform entrypoints are guarded so failures report cleanly instead of crashing the app.
  */
 class ScreenShareService : Service() {
     private var mediaProjection: MediaProjection? = null
@@ -43,47 +46,68 @@ class ScreenShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
-            stopCapture()
+            stopCapture(reportStopped = true)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        ensureChannel()
-        val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        val fgResult = runCatching {
+            ensureChannel()
+            val notification = buildNotification()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }
+        fgResult.onFailure { err ->
+            val msg = "Screen share service blocked: ${err.message}"
+            CrashLogStore.recordError("ScreenShare", msg, err)
+            BridgeSessionManager.reportScreenShareState(false, msg)
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
             ?: Activity.RESULT_CANCELED
-        @Suppress("DEPRECATION")
-        val data: Intent? = intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+        val data: Intent? = intent?.let {
+            IntentCompat.getParcelableExtra(it, EXTRA_RESULT_DATA, Intent::class.java)
+        }
         if (resultCode != Activity.RESULT_OK || data == null) {
             BridgeSessionManager.reportScreenShareState(false, "Screen share cancelled.")
-            stopCapture()
+            stopCapture(reportStopped = false)
             stopSelf()
             return START_NOT_STICKY
         }
 
-        startCapture(resultCode, data)
+        if (!BridgeSessionManager.state.value.connected) {
+            BridgeSessionManager.reportScreenShareState(false, "Connect to your PC before sharing screen.")
+            stopCapture(reportStopped = false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        runCatching {
+            startCapture(resultCode, data)
+        }.onFailure { err ->
+            val msg = "Screen share failed: ${err::class.java.simpleName}: ${err.message}"
+            CrashLogStore.recordError("ScreenShare", msg, err)
+            BridgeSessionManager.reportScreenShareState(false, msg)
+            stopCapture(reportStopped = false)
+            stopSelf()
+        }
         return START_NOT_STICKY
     }
 
     private fun startCapture(resultCode: Int, data: Intent) {
-        stopCapture()
+        stopCapture(reportStopped = false)
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mgr.getMediaProjection(resultCode, data)
-        if (projection == null) {
-            BridgeSessionManager.reportScreenShareState(false, "Could not start screen projection.")
-            stopSelf()
-            return
-        }
+            ?: error("Android returned null MediaProjection token")
         mediaProjection = projection
 
         val bgThread = HandlerThread("MobiDockScreenShare").apply { start() }
@@ -94,7 +118,7 @@ class ScreenShareService : Service() {
         projection.registerCallback(
             object : MediaProjection.Callback() {
                 override fun onStop() {
-                    stopCapture()
+                    stopCapture(reportStopped = true)
                     stopSelf()
                 }
             },
@@ -112,7 +136,10 @@ class ScreenShareService : Service() {
         frameCount = 0
 
         reader.setOnImageAvailableListener({ ir ->
-            val image = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
+            val image = runCatching { ir.acquireLatestImage() }.getOrNull()
+                ?: return@setOnImageAvailableListener
+            var rawBmp: Bitmap? = null
+            var cropped: Bitmap? = null
             try {
                 val now = System.currentTimeMillis()
                 if (now - lastFrameMs < MIN_INTERVAL_MS) return@setOnImageAvailableListener
@@ -120,22 +147,24 @@ class ScreenShareService : Service() {
 
                 val plane = image.planes[0]
                 val buffer = plane.buffer
-                val pixelStride = plane.pixelStride
+                val pixelStride = plane.pixelStride.coerceAtLeast(1)
                 val rowStride = plane.rowStride
-                val rowPadding = rowStride - pixelStride * image.width
+                val rowPadding = (rowStride - pixelStride * image.width).coerceAtLeast(0)
                 val bitmapWidth = image.width + rowPadding / pixelStride
-                val rawBmp = Bitmap.createBitmap(bitmapWidth, image.height, Bitmap.Config.ARGB_8888)
+                rawBmp = Bitmap.createBitmap(bitmapWidth, image.height, Bitmap.Config.ARGB_8888)
                 buffer.rewind()
                 rawBmp.copyPixelsFromBuffer(buffer)
-                val cropped = if (bitmapWidth != image.width) {
-                    Bitmap.createBitmap(rawBmp, 0, 0, image.width, image.height).also { rawBmp.recycle() }
+                cropped = if (bitmapWidth != image.width) {
+                    Bitmap.createBitmap(rawBmp, 0, 0, image.width, image.height).also {
+                        rawBmp?.recycle()
+                        rawBmp = null
+                    }
                 } else {
-                    rawBmp
+                    rawBmp.also { rawBmp = null }
                 }
 
                 val out = ByteArrayOutputStream(48 * 1024)
-                cropped.compress(Bitmap.CompressFormat.JPEG, 65, out)
-                cropped.recycle()
+                cropped!!.compress(Bitmap.CompressFormat.JPEG, 65, out)
 
                 val hdr = VideoFrameHeader(
                     codec = VideoCodec.JPEG,
@@ -149,9 +178,12 @@ class ScreenShareService : Service() {
                     BridgeSessionManager.reportScreenShareFrames(frameCount, image.width, image.height)
                 }
             } catch (t: Throwable) {
+                CrashLogStore.recordError("ScreenShareFrame", "${t::class.java.simpleName}: ${t.message}", t)
                 BridgeSessionManager.reportScreenShareState(false, "Screen share error: ${t.message}")
             } finally {
-                image.close()
+                runCatching { cropped?.recycle() }
+                runCatching { rawBmp?.recycle() }
+                runCatching { image.close() }
             }
         }, bgHandler)
 
@@ -168,7 +200,7 @@ class ScreenShareService : Service() {
         BridgeSessionManager.reportScreenShareState(true, "Sharing screen (${capW}x${capH})")
     }
 
-    private fun stopCapture() {
+    private fun stopCapture(reportStopped: Boolean) {
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
@@ -178,12 +210,14 @@ class ScreenShareService : Service() {
         runCatching { thread?.quitSafely() }
         thread = null
         handler = null
-        BridgeSessionManager.reportScreenShareState(false, "Screen sharing stopped")
+        if (reportStopped) {
+            BridgeSessionManager.reportScreenShareState(false, "Screen sharing stopped")
+        }
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
     }
 
     override fun onDestroy() {
-        stopCapture()
+        stopCapture(reportStopped = true)
         super.onDestroy()
     }
 

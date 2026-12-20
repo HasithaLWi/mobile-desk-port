@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bridge_mirror::{decode_video_payload_to_nv12, new_live_video_slot, KeymapProfile, LiveVideoSlot};
@@ -98,6 +98,8 @@ pub struct BridgeSnapshot {
     pub connected_device: Option<String>,
     pub connection_kind: Option<ConnectionKind>,
     pub sas_code: Option<String>,
+    pub last_disconnect_reason: Option<String>,
+    pub last_error: Option<String>,
     pub pings_answered: u64,
     pub udp_packets_received: u64,
     pub udp_packets_rejected: u64,
@@ -194,6 +196,13 @@ impl ActiveFileTransfer {
         };
 
         Ok((verified, digest, saved_path))
+    }
+
+    fn abort(mut self) {
+        drop(self.file.take());
+        if let Some(part) = self.part_path.take() {
+            let _ = fs::remove_file(part);
+        }
     }
 }
 
@@ -355,6 +364,7 @@ impl BridgeDaemon {
             snap.mdns_active = mdns_guard.is_some();
             snap.control_port = bound_control_port;
             snap.udp_port = bound_udp_port;
+            snap.last_error = None;
             snap.pairing_uri = format_pairing_uri(
                 &snap.selected_ip,
                 bound_control_port,
@@ -376,22 +386,220 @@ impl BridgeDaemon {
         }
 
         let (mut stream, _) = listener.accept().await?;
-        let mut session = accept_pairing(
-            &mut stream,
-            &self.identity,
-            &self.config.host_device_id,
-            &self.config.host_name,
-            &self.config.pairing_token,
+        let _ = stream.set_nodelay(true);
+        let session = tokio::time::timeout(
+            Duration::from_secs(15),
+            accept_pairing(
+                &mut stream,
+                &self.identity,
+                &self.config.host_device_id,
+                &self.config.host_name,
+                &self.config.pairing_token,
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| bridge_transport::TransportError::PairingRejected("handshake timed out".into()))??;
 
         {
             let mut snap = self.snapshot.write().await;
             snap.connected_device = Some(session.peer_device_name.clone());
             snap.connection_kind = Some(ConnectionKind::WifiLan);
             snap.sas_code = Some(session.sas_code.clone());
+            snap.last_disconnect_reason = None;
         }
 
+        let mut action_rx = self.action_rx.lock().await.take();
+        let mut auth_rx = self.auth_rx.lock().await.take();
+        let _ = self
+            .run_session(
+                stream,
+                &udp_socket,
+                session,
+                &mut action_rx,
+                &mut auth_rx,
+                false,
+                None,
+            )
+            .await;
+
+        {
+            let mut snap = self.snapshot.write().await;
+            snap.listening = false;
+            snap.mdns_active = false;
+        }
+        drop(mdns_guard);
+        Ok(self.snapshot().await)
+    }
+
+    /// Persistent desktop listener: stays listening across disconnects/crashes, detects silent drops
+    /// with a 3s heartbeat ping / 12s idle deadline, and clears live peer state immediately on exit.
+    pub async fn serve_forever(
+        &self,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), bridge_transport::TransportError> {
+        let tcp_addr: SocketAddr = format!("{}:{}", self.config.bind_ip, self.config.control_port)
+            .parse()
+            .expect("valid bind TCP address");
+        let udp_addr: SocketAddr = format!("{}:{}", self.config.bind_ip, self.config.udp_port)
+            .parse()
+            .expect("valid bind UDP address");
+
+        let listener = match bind_control_listener(tcp_addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                self.snapshot.write().await.last_error = Some(format!("TCP bind failed: {err}"));
+                return Err(err);
+            }
+        };
+        let udp_socket = match bind_udp_channel(udp_addr).await {
+            Ok(u) => u,
+            Err(err) => {
+                self.snapshot.write().await.last_error = Some(format!("UDP bind failed: {err}"));
+                return Err(err);
+            }
+        };
+        let bound_control_port = listener.local_addr()?.port();
+        let bound_udp_port = udp_socket.local_addr()?.port();
+
+        let selected_ip = {
+            let snap = self.snapshot.read().await;
+            snap.selected_ip.clone()
+        };
+        let mdns_guard = if self.config.advertise_mdns {
+            MdnsAdvertiser::start(
+                &self.config.host_device_id,
+                &self.config.host_name,
+                bound_control_port,
+                bound_udp_port,
+                &selected_ip,
+                APP_VERSION,
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        {
+            let mut snap = self.snapshot.write().await;
+            snap.listening = true;
+            snap.mdns_active = mdns_guard.is_some();
+            snap.control_port = bound_control_port;
+            snap.udp_port = bound_udp_port;
+            snap.last_error = None;
+            snap.pairing_uri = format_pairing_uri(
+                &snap.selected_ip,
+                bound_control_port,
+                bound_udp_port,
+                &self.config.pairing_token,
+                &self.config.host_name,
+            );
+        }
+
+        let mut action_rx = self.action_rx.lock().await.take();
+        let mut auth_rx = self.auth_rx.lock().await.take();
+
+        loop {
+            let accept_res = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = listener.accept() => res,
+            };
+            let (mut stream, peer_addr) = match accept_res {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.snapshot.write().await.last_error = Some(format!("Accept error: {err}"));
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+            };
+            let _ = stream.set_nodelay(true);
+
+            let pair_res = tokio::time::timeout(
+                Duration::from_secs(10),
+                accept_pairing(
+                    &mut stream,
+                    &self.identity,
+                    &self.config.host_device_id,
+                    &self.config.host_name,
+                    &self.config.pairing_token,
+                ),
+            )
+            .await;
+
+            let session = match pair_res {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => {
+                    let mut snap = self.snapshot.write().await;
+                    snap.last_disconnect_reason =
+                        Some(format!("Pairing attempt from {peer_addr} failed: {err}"));
+                    continue;
+                }
+                Err(_) => {
+                    let mut snap = self.snapshot.write().await;
+                    snap.last_disconnect_reason = Some(format!(
+                        "Pairing attempt from {peer_addr} timed out — waiting to reconnect."
+                    ));
+                    continue;
+                }
+            };
+
+            let device_name = session.peer_device_name.clone();
+            {
+                let mut snap = self.snapshot.write().await;
+                snap.connected_device = Some(device_name.clone());
+                snap.connection_kind = Some(ConnectionKind::WifiLan);
+                snap.sas_code = Some(session.sas_code.clone());
+                snap.last_disconnect_reason = None;
+                snap.last_error = None;
+            }
+
+            let reason = self
+                .run_session(
+                    stream,
+                    &udp_socket,
+                    session,
+                    &mut action_rx,
+                    &mut auth_rx,
+                    true,
+                    Some(&mut shutdown_rx),
+                )
+                .await;
+
+            {
+                let mut snap = self.snapshot.write().await;
+                snap.connected_device = None;
+                snap.connection_kind = None;
+                snap.sas_code = None;
+                snap.last_disconnect_reason = Some(format!(
+                    "{device_name} {reason} — ready to reconnect."
+                ));
+            }
+
+            if *shutdown_rx.borrow() {
+                break;
+            }
+        }
+
+        drop(mdns_guard);
+        let mut snap = self.snapshot.write().await;
+        snap.listening = false;
+        snap.mdns_active = false;
+        snap.connected_device = None;
+        snap.connection_kind = None;
+        snap.sas_code = None;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_session(
+        &self,
+        mut stream: tokio::net::TcpStream,
+        udp_socket: &tokio::net::UdpSocket,
+        mut session: bridge_transport::PairedSession,
+        action_rx: &mut Option<mpsc::UnboundedReceiver<NotificationAction>>,
+        auth_rx: &mut Option<mpsc::UnboundedReceiver<BiometricAuthRequest>>,
+        enable_host_heartbeat: bool,
+        mut shutdown_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    ) -> String {
         let mut injector = default_input_injector(self.config.inject_input);
         let clipboard = default_clipboard_port(self.config.sync_clipboard);
         let mut video_shm = SharedVideoPublisher::open_default();
@@ -399,8 +607,9 @@ impl BridgeDaemon {
         let mut last_clip_seq = clipboard.sequence_number();
         let mut last_written_clip: Option<String> = None;
         let mut clip_tick = tokio::time::interval(Duration::from_millis(400));
-        let mut action_rx = self.action_rx.lock().await.take();
-        let mut auth_rx = self.auth_rx.lock().await.take();
+        let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(3));
+        heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_activity = Instant::now();
         let mut pending_challenges: HashMap<String, Vec<u8>> = HashMap::new();
 
         let mut tcp_buf = BytesMut::with_capacity(64 * 1024);
@@ -410,17 +619,35 @@ impl BridgeDaemon {
         let mut video_seq = 0u64;
         let mut active_transfer: Option<ActiveFileTransfer> = None;
 
-        loop {
+        let disconnect_reason = loop {
             tokio::select! {
+                _ = async {
+                    match shutdown_rx.as_mut() {
+                        Some(rx) => { let _ = rx.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    break "disconnected (listener stopped)".to_string();
+                }
                 res = read_frame(&mut stream, &mut tcp_buf) => {
                     let frame = match res {
-                        Ok(f) => f,
-                        Err(bridge_transport::TransportError::Closed) => break,
-                        Err(e) => return Err(e),
+                        Ok(f) => {
+                            last_activity = Instant::now();
+                            f
+                        }
+                        Err(bridge_transport::TransportError::Closed) => {
+                            break "disconnected".to_string();
+                        }
+                        Err(e) => {
+                            break format!("disconnected ({e})");
+                        }
                     };
                     match frame.header.channel {
                         Channel::Control => {
-                            let env = decode_control(&frame)?;
+                            let env = match decode_control(&frame) {
+                                Ok(env) => env,
+                                Err(e) => break format!("protocol error ({e})"),
+                            };
                             match env.body {
                                 Some(Body::Command(cmd)) => {
                                     if let Some(CmdPayload::PingTimestampUs(ts)) = cmd.payload {
@@ -428,7 +655,14 @@ impl BridgeDaemon {
                                         let pong = ControlCommand {
                                             payload: Some(CmdPayload::PongTimestampUs(ts)),
                                         };
-                                        write_frame(&mut stream, &encode_control(seq, Body::Command(pong))?).await?;
+                                        match encode_control(seq, Body::Command(pong)) {
+                                            Ok(out) => {
+                                                if let Err(e) = write_frame(&mut stream, &out).await {
+                                                    break format!("connection lost ({e})");
+                                                }
+                                            }
+                                            Err(e) => break format!("encode error ({e})"),
+                                        }
                                         self.snapshot.write().await.pings_answered += 1;
                                     }
                                 }
@@ -475,9 +709,9 @@ impl BridgeDaemon {
                                             &challenge,
                                             &resp.signature,
                                         ).is_ok() {
-                                            "Approved & verified by phone fingerprint".into()
+                                            "Approved & verified by phone lock".into()
                                         } else {
-                                            "Rejected: invalid biometric signature".into()
+                                            "Rejected: invalid device signature".into()
                                         }
                                     } else {
                                         "Ignored unknown approval response".into()
@@ -496,6 +730,9 @@ impl BridgeDaemon {
                                     seq += 1;
                                     let ack = match init {
                                         Ok(transfer) => {
+                                            if let Some(prev) = active_transfer.take() {
+                                                prev.abort();
+                                            }
                                             active_transfer = Some(transfer);
                                             FileTransferAck {
                                                 transfer_id,
@@ -511,21 +748,36 @@ impl BridgeDaemon {
                                             reason: err.to_string(),
                                         },
                                     };
-                                    write_frame(&mut stream, &encode_control(seq, Body::FileAck(ack))?).await?;
+                                    match encode_control(seq, Body::FileAck(ack)) {
+                                        Ok(out) => {
+                                            if let Err(e) = write_frame(&mut stream, &out).await {
+                                                break format!("connection lost ({e})");
+                                            }
+                                        }
+                                        Err(e) => break format!("encode error ({e})"),
+                                    }
                                 }
                                 _ => {}
                             }
                         }
                         Channel::Data => {
                             if let Some(ref mut transfer) = active_transfer {
-                                transfer.write_chunk(&frame.payload)?;
+                                if let Err(e) = transfer.write_chunk(&frame.payload) {
+                                    if let Some(failed) = active_transfer.take() {
+                                        failed.abort();
+                                    }
+                                    break format!("file write failed ({e})");
+                                }
                                 self.snapshot.write().await.file_bytes_received += frame.payload.len() as u64;
 
                                 if transfer.received_bytes >= transfer.expected_size {
                                     let transfer = active_transfer.take().unwrap();
                                     let tid = transfer.transfer_id.clone();
                                     let recv_bytes = transfer.received_bytes;
-                                    let (verified, digest, saved_path) = transfer.finish()?;
+                                    let (verified, digest, saved_path) = match transfer.finish() {
+                                        Ok(res) => res,
+                                        Err(e) => break format!("file finish failed ({e})"),
+                                    };
                                     {
                                         let mut snap = self.snapshot.write().await;
                                         if verified {
@@ -542,14 +794,23 @@ impl BridgeDaemon {
                                         bytes_received: recv_bytes,
                                         sha256: digest,
                                     };
-                                    write_frame(&mut stream, &encode_control(seq, Body::FileComplete(complete))?).await?;
+                                    match encode_control(seq, Body::FileComplete(complete)) {
+                                        Ok(out) => {
+                                            if let Err(e) = write_frame(&mut stream, &out).await {
+                                                break format!("connection lost ({e})");
+                                            }
+                                        }
+                                        Err(e) => break format!("encode error ({e})"),
+                                    }
                                 }
                             }
                         }
                         Channel::Video => {
-                            let mut snap = self.snapshot.write().await;
-                            snap.video_frames_received += 1;
-                            if let Ok(Some((hdr, nv12))) = decode_video_payload_to_nv12(&frame.payload) {
+                            // Decode outside the snapshot write lock so UI polling stays instant.
+                            let decoded = decode_video_payload_to_nv12(&frame.payload);
+                            let mut resolution = None;
+                            let mut did_decode = false;
+                            if let Ok(Some((hdr, nv12))) = decoded {
                                 video_seq += 1;
                                 let _ = video_shm.publish_nv12(
                                     nv12.width,
@@ -558,11 +819,17 @@ impl BridgeDaemon {
                                     &nv12.uv_plane,
                                     hdr.pts_us,
                                 );
-                                snap.decoded_video_frames += 1;
-                                snap.last_video_resolution = Some(format!("{}x{}", nv12.width, nv12.height));
+                                resolution = Some(format!("{}x{}", nv12.width, nv12.height));
+                                did_decode = true;
                                 if let Ok(mut guard) = self.video_slot.lock() {
                                     *guard = Some((video_seq, nv12));
                                 }
+                            }
+                            let mut snap = self.snapshot.write().await;
+                            snap.video_frames_received += 1;
+                            if did_decode {
+                                snap.decoded_video_frames += 1;
+                                snap.last_video_resolution = resolution;
                             }
                         }
                         Channel::Audio => {
@@ -581,9 +848,13 @@ impl BridgeDaemon {
                     }
                 }
                 res = udp_socket.recv_from(&mut udp_buf) => {
-                    let (len, _) = res?;
+                    let (len, _) = match res {
+                        Ok(pair) => pair,
+                        Err(_) => continue,
+                    };
                     match session.udp_cipher.open(UDP_AAD, &udp_buf[..len]) {
                         Ok(plain) => {
+                            last_activity = Instant::now();
                             let mut view = BytesMut::from(plain.as_slice());
                             if let Ok(Some(Frame { header, payload })) = Frame::try_decode(&mut view) {
                                 if matches!(header.channel, Channel::Input | Channel::Sensors)
@@ -629,6 +900,27 @@ impl BridgeDaemon {
                         }
                     }
                 }
+                _ = heartbeat_tick.tick(), if enable_host_heartbeat => {
+                    if last_activity.elapsed() > Duration::from_secs(12) {
+                        break "timed out (no response)".to_string();
+                    }
+                    seq += 1;
+                    let now_us = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_micros() as u64)
+                        .unwrap_or(0);
+                    let ping = ControlCommand {
+                        payload: Some(CmdPayload::PingTimestampUs(now_us)),
+                    };
+                    match encode_control(seq, Body::Command(ping)) {
+                        Ok(out) => {
+                            if let Err(e) = write_frame(&mut stream, &out).await {
+                                break format!("connection lost ({e})");
+                            }
+                        }
+                        Err(e) => break format!("heartbeat encode error ({e})"),
+                    }
+                }
                 _ = clip_tick.tick(), if self.config.sync_clipboard => {
                     let cur_seq = clipboard.sequence_number();
                     if cur_seq != last_clip_seq {
@@ -643,7 +935,11 @@ impl BridgeDaemon {
                                     sequence: clip_out_seq,
                                     source_device_id: self.config.host_device_id.clone(),
                                 };
-                                write_frame(&mut stream, &encode_control(seq, Body::Clipboard(sync))?).await?;
+                                if let Ok(out) = encode_control(seq, Body::Clipboard(sync)) {
+                                    if let Err(e) = write_frame(&mut stream, &out).await {
+                                        break format!("connection lost ({e})");
+                                    }
+                                }
                             }
                         }
                     }
@@ -655,7 +951,11 @@ impl BridgeDaemon {
                     }
                 } => {
                     seq += 1;
-                    write_frame(&mut stream, &encode_control(seq, Body::NotificationAction(action))?).await?;
+                    if let Ok(out) = encode_control(seq, Body::NotificationAction(action)) {
+                        if let Err(e) = write_frame(&mut stream, &out).await {
+                            break format!("connection lost ({e})");
+                        }
+                    }
                 }
                 Some(auth_req) = async {
                     match auth_rx.as_mut() {
@@ -665,13 +965,19 @@ impl BridgeDaemon {
                 } => {
                     pending_challenges.insert(auth_req.request_id.clone(), auth_req.challenge.clone());
                     seq += 1;
-                    write_frame(&mut stream, &encode_control(seq, Body::AuthRequest(auth_req))?).await?;
+                    if let Ok(out) = encode_control(seq, Body::AuthRequest(auth_req)) {
+                        if let Err(e) = write_frame(&mut stream, &out).await {
+                            break format!("connection lost ({e})");
+                        }
+                    }
                 }
             }
-        }
+        };
 
-        drop(mdns_guard);
-        Ok(self.snapshot().await)
+        if let Some(leftover) = active_transfer.take() {
+            leftover.abort();
+        }
+        disconnect_reason
     }
 }
 

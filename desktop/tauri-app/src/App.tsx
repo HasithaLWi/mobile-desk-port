@@ -35,6 +35,8 @@ interface BridgeSnapshot {
   connected_device: string | null;
   connection_kind: string | null;
   sas_code: string | null;
+  last_disconnect_reason: string | null;
+  last_error: string | null;
   pings_answered: number;
   udp_packets_received: number;
   udp_packets_rejected: number;
@@ -74,6 +76,8 @@ const FALLBACK_SNAPSHOT: BridgeSnapshot = {
   connected_device: null,
   connection_kind: null,
   sas_code: null,
+  last_disconnect_reason: null,
+  last_error: null,
   pings_answered: 0,
   udp_packets_received: 0,
   udp_packets_rejected: 0,
@@ -174,6 +178,17 @@ export default function App() {
       setStatusMessage(msg);
       await refreshSnapshot();
       await refreshQr(selectedIp);
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleStopListener() {
+    if (!isTauriRuntime()) return;
+    try {
+      const msg = await invoke<string>("stop_daemon_session");
+      setStatusMessage(msg);
+      await refreshSnapshot();
     } catch (err) {
       setStatusMessage(String(err));
     }
@@ -302,7 +317,9 @@ export default function App() {
             {snapshot.connected_device
               ? `Connected: ${snapshot.connected_device}`
               : snapshot.listening
-                ? "Ready to Pair"
+                ? snapshot.last_disconnect_reason
+                  ? "Disconnected · Listening"
+                  : "Ready to Pair"
                 : "Offline"}
           </span>
           <button
@@ -372,9 +389,26 @@ export default function App() {
             />
             Sync Clipboard Both Ways
           </label>
-          <button className="btn btn-green" onClick={handleStartListener}>
-            {snapshot.listening ? "Listening on Local Wi-Fi" : "Start Listening"}
-          </button>
+          <div className="row">
+            <button
+              className="btn btn-green"
+              style={{ flex: 1 }}
+              onClick={handleStartListener}
+              disabled={snapshot.listening}
+            >
+              {snapshot.listening ? "Listening on Local Wi-Fi" : "Start Listening"}
+            </button>
+            {snapshot.listening && (
+              <button className="btn btn-secondary" onClick={() => void handleStopListener()}>
+                Stop
+              </button>
+            )}
+          </div>
+          {(snapshot.last_error || (!snapshot.connected_device && snapshot.last_disconnect_reason)) && (
+            <div className="note-box">
+              {snapshot.last_error || snapshot.last_disconnect_reason}
+            </div>
+          )}
         </article>
 
         <article className="card">
@@ -414,7 +448,7 @@ export default function App() {
             <br />
             Last File: {snapshot.last_saved_file ?? "None"}
             <br />
-            Fingerprint Approval: {snapshot.last_auth_status ?? "Not requested"}
+            Phone Approval: {snapshot.last_auth_status ?? "Not requested"}
           </p>
           <label className="toggle">
             <input
@@ -425,7 +459,7 @@ export default function App() {
             Use Phone Motion to Move Mouse
           </label>
           <button className="btn btn-secondary" onClick={() => void handleRequestApproval()}>
-            Request Phone Fingerprint Approval
+            Request Phone Screen Lock Approval
           </button>
         </article>
 

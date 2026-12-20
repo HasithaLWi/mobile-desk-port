@@ -19,6 +19,7 @@ import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 
 private val UDP_AAD = "deskbridge-udp".toByteArray(Charsets.UTF_8)
@@ -38,9 +39,11 @@ class BridgeClient(
     private val deviceName: String,
     private val identity: DeviceIdentity = DeviceIdentity.generate(),
 ) : Closeable {
+    @Volatile
     private var tcpSocket: Socket? = null
     private var tcpIn: InputStream? = null
     private var tcpOut: OutputStream? = null
+    @Volatile
     private var udpSocket: DatagramSocket? = null
     private var hostAddr: InetAddress? = null
     private var hostUdpPort: Int = 0
@@ -55,15 +58,19 @@ class BridgeClient(
         udpPort: Int,
         pairingToken: String,
         timeoutMs: Int = 5_000,
+        connectTimeoutMs: Int = timeoutMs,
+        readTimeoutAfterPairMs: Int = timeoutMs,
     ): PairedHostSession {
-        val socket = Socket(host, controlPort).apply {
-            soTimeout = timeoutMs
-            tcpNoDelay = true
-        }
+        val targetAddr = InetAddress.getByName(host)
+        val socket = Socket()
         tcpSocket = socket
+        socket.tcpNoDelay = true
+        socket.keepAlive = true
+        socket.connect(InetSocketAddress(targetAddr, controlPort), connectTimeoutMs)
+        socket.soTimeout = timeoutMs
         tcpIn = socket.getInputStream()
         tcpOut = socket.getOutputStream()
-        hostAddr = InetAddress.getByName(host)
+        hostAddr = targetAddr
         hostUdpPort = udpPort
         udpSocket = DatagramSocket()
 
@@ -135,6 +142,7 @@ class BridgeClient(
         }
 
         udpCipher = cipher
+        socket.soTimeout = readTimeoutAfterPairMs
         return PairedHostSession(
             hostDeviceId = hostHello.device_id,
             hostDeviceName = hostHello.device_name,
@@ -152,6 +160,34 @@ class BridgeClient(
             ?: throw IllegalStateException("Expected pong_timestamp_us, got $reply")
         check(echoed == sentUs) { "Pong timestamp mismatch: sent=$sentUs echoed=$echoed" }
         return (System.nanoTime() / 1_000L) - sentUs
+    }
+
+    fun sendPing(timestampUs: Long = System.nanoTime() / 1_000L) {
+        sendControl(ControlEnvelope(command = ControlCommand(ping_timestamp_us = timestampUs)))
+    }
+
+    fun sendPong(timestampUs: Long) {
+        sendControl(ControlEnvelope(command = ControlCommand(pong_timestamp_us = timestampUs)))
+    }
+
+    fun sendFileOffer(
+        transferId: String,
+        fileName: String,
+        fileSize: Long,
+        sha256: ByteArray,
+        mimeType: String = "application/octet-stream",
+    ) {
+        sendControl(
+            ControlEnvelope(
+                file_offer = FileTransferOffer(
+                    transfer_id = transferId,
+                    file_name = fileName,
+                    file_size = fileSize,
+                    mime_type = mimeType,
+                    sha256 = sha256.toByteString(),
+                ),
+            ),
+        )
     }
 
     fun sendClipboardText(text: String, seq: Long) {

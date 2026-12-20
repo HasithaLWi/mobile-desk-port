@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import dev.deskbridge.app.util.CrashLogStore
 import dev.deskbridge.protocol.AudioCodec
 import dev.deskbridge.protocol.AudioFrameHeader
 import java.util.concurrent.atomic.AtomicBoolean
@@ -23,24 +24,33 @@ class MicStreamer(
     fun start(sampleRateHz: Int = 48_000, frameMs: Int = 20) {
         if (!running.compareAndSet(false, true)) return
         val chunkBytes = (sampleRateHz * 2 * frameMs) / 1000 // 1920 bytes @ 48kHz/20ms
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRateHz,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(chunkBytes * 2)
 
         worker = Thread({
             var recorder: AudioRecord? = null
             try {
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRateHz,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                )
+                if (minBuf <= 0) {
+                    val msg = "Audio buffer unsupported on this phone ($minBuf)"
+                    CrashLogStore.recordError("Mic", msg)
+                    onError(msg)
+                    return@Thread
+                }
+                val bufSize = minBuf.coerceAtLeast(chunkBytes * 2)
                 recorder = AudioRecord(
                     MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                     sampleRateHz,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf,
+                    bufSize,
                 )
                 if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                    onError("AudioRecord failed to initialize")
+                    val msg = "AudioRecord failed to initialize"
+                    CrashLogStore.recordError("Mic", msg)
+                    onError(msg)
                     return@Thread
                 }
                 val buffer = ByteArray(chunkBytes)
@@ -55,16 +65,23 @@ class MicStreamer(
                             ptsUs = System.nanoTime() / 1_000L,
                         ).encode()
                         onEncodedAudio(hdr + buffer.copyOf(read))
+                    } else if (read < 0) {
+                        val msg = "Microphone read error ($read)"
+                        CrashLogStore.recordError("Mic", msg)
+                        onError(msg)
+                        break
                     }
                 }
             } catch (t: Throwable) {
-                onError("Microphone error: ${t.message}")
+                val msg = "Microphone error: ${t::class.java.simpleName}: ${t.message}"
+                CrashLogStore.recordError("Mic", msg, t)
+                onError(msg)
             } finally {
                 runCatching { recorder?.stop() }
                 runCatching { recorder?.release() }
                 running.set(false)
             }
-        }, "DeskBridgeMic").apply { start() }
+        }, "MobiDockMic").apply { start() }
     }
 
     fun stop() {

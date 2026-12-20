@@ -5,6 +5,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import dev.deskbridge.app.util.CrashLogStore
 import dev.deskbridge.protocol.InputPacket
 import dev.deskbridge.protocol.InputPacketKind
 
@@ -16,23 +17,28 @@ class SensorStreamer(
     context: Context,
     private val onSample: (InputPacket) -> Unit,
 ) : SensorEventListener {
-    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     private val rotationSensor: Sensor? =
-        sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
-            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
+            ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
     private var lastSentMs: Long = 0L
     private var active: Boolean = false
 
     fun start(): Boolean {
         if (active) return true
+        val mgr = sensorManager ?: return false
         val sensor = rotationSensor ?: return false
-        active = sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
-        return active
+        return runCatching {
+            active = mgr.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
+            active
+        }.onFailure { err ->
+            CrashLogStore.recordError("Motion", "Sensor register failed: ${err.message}", err)
+        }.getOrDefault(false)
     }
 
     fun stop() {
         if (!active) return
-        sensorManager.unregisterListener(this)
+        runCatching { sensorManager?.unregisterListener(this) }
         active = false
     }
 

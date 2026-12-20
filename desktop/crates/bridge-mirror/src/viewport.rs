@@ -33,7 +33,25 @@ pub struct Nv12Frame {
 }
 
 impl Nv12Frame {
-    /// Generates a deterministic color-gradient NV12 test frame displayed before live frames arrive.
+    /// Generates a calm slate standby frame shown while waiting for live phone frames.
+    pub fn waiting_slate(width: u32, height: u32) -> Self {
+        let w = width.max(2) & !1;
+        let h = height.max(2) & !1;
+        let y_plane = vec![42u8; (w * h) as usize];
+        let mut uv_plane = Vec::with_capacity(((w / 2) * (h / 2) * 2) as usize);
+        for _ in 0..((w / 2) * (h / 2)) {
+            uv_plane.push(134u8);
+            uv_plane.push(124u8);
+        }
+        Self {
+            width: w,
+            height: h,
+            y_plane,
+            uv_plane,
+        }
+    }
+
+    /// Generates a deterministic color-gradient NV12 test frame.
     pub fn test_pattern(width: u32, height: u32) -> Self {
         let w = width.max(2) & !1;
         let h = height.max(2) & !1;
@@ -66,7 +84,13 @@ impl Nv12Frame {
 
 #[cfg(feature = "native-viewport")]
 pub mod native {
-    use std::sync::Arc;
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc, Arc, Mutex,
+        },
+        time::{Duration, Instant},
+    };
 
     use super::{Nv12Frame, ViewportConfig, NV12_SHADER_WGSL};
     use crate::decoder::LiveVideoSlot;
@@ -74,9 +98,128 @@ pub mod native {
         application::ApplicationHandler,
         dpi::LogicalSize,
         event::WindowEvent,
-        event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+        event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
         window::{Window, WindowAttributes, WindowId},
     };
+
+    #[derive(Debug, Clone)]
+    enum ViewportCommand {
+        Show(ViewportConfig),
+        #[allow(dead_code)]
+        Hide,
+    }
+
+    struct ViewportHandle {
+        proxy: EventLoopProxy<ViewportCommand>,
+        visible: Arc<AtomicBool>,
+    }
+
+    /// Reusable native viewport host keeping one `winit` `EventLoop` alive per process.
+    /// Closing the window hides it instead of exiting the event loop so it can be reopened cleanly.
+    #[derive(Clone, Default)]
+    pub struct ViewportController {
+        inner: Arc<Mutex<Option<ViewportHandle>>>,
+    }
+
+    impl ViewportController {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        pub fn is_open(&self) -> bool {
+            self.inner
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|h| h.visible.load(Ordering::SeqCst)))
+                .unwrap_or(false)
+        }
+
+        pub fn open_or_show(
+            &self,
+            config: ViewportConfig,
+            video_slot: LiveVideoSlot,
+        ) -> Result<String, String> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "viewport state lock poisoned".to_string())?;
+
+            if let Some(handle) = guard.as_ref() {
+                match handle.proxy.send_event(ViewportCommand::Show(config)) {
+                    Ok(()) => {
+                        handle.visible.store(true, Ordering::SeqCst);
+                        return Ok("Live Screen window opened.".into());
+                    }
+                    Err(_) => {
+                        *guard = None;
+                        return Err(
+                            "Live Screen window stopped unexpectedly. Please restart MobiDock."
+                                .into(),
+                        );
+                    }
+                }
+            }
+
+            let (init_tx, init_rx) =
+                mpsc::sync_channel::<Result<EventLoopProxy<ViewportCommand>, String>>(1);
+            let visible = Arc::new(AtomicBool::new(true));
+            let visible_thread = visible.clone();
+
+            std::thread::Builder::new()
+                .name("mobidock-viewport".into())
+                .spawn(move || {
+                    let mut builder = EventLoop::<ViewportCommand>::with_user_event();
+                    #[cfg(target_os = "windows")]
+                    {
+                        use winit::platform::windows::EventLoopBuilderExtWindows;
+                        builder.with_any_thread(true);
+                    }
+                    let event_loop = match builder.build() {
+                        Ok(el) => el,
+                        Err(e) => {
+                            let _ = init_tx.send(Err(format!("event loop init: {e}")));
+                            return;
+                        }
+                    };
+                    let proxy = event_loop.create_proxy();
+                    let mut app = ViewportApp {
+                        config,
+                        video_slot: Some(video_slot),
+                        last_seq: 0,
+                        has_live_frame: false,
+                        live_w: 0,
+                        live_h: 0,
+                        visible: visible_thread,
+                        ready_tx: Some((init_tx, proxy)),
+                        window: None,
+                        renderer: None,
+                    };
+                    if let Err(e) = event_loop.run_app(&mut app) {
+                        if let Some((tx, _)) = app.ready_tx.take() {
+                            let _ = tx.send(Err(format!("viewport run: {e}")));
+                        } else {
+                            eprintln!("Live Screen loop exited: {e}");
+                        }
+                    }
+                })
+                .map_err(|e| format!("failed to spawn Live Screen thread: {e}"))?;
+
+            match init_rx.recv_timeout(Duration::from_secs(6)) {
+                Ok(Ok(proxy)) => {
+                    *guard = Some(ViewportHandle { proxy, visible });
+                    Ok("Live Screen window opened.".into())
+                }
+                Ok(Err(err)) => {
+                    visible.store(false, Ordering::SeqCst);
+                    Err(format!("Live Screen error: {err}"))
+                }
+                Err(_) => {
+                    visible.store(false, Ordering::SeqCst);
+                    Err("Live Screen window timed out while initializing graphics.".into())
+                }
+            }
+        }
+    }
 
     struct Nv12Renderer {
         surface: wgpu::Surface<'static>,
@@ -316,7 +459,7 @@ pub mod native {
             let output = match self.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(tex)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
-                wgpu::CurrentSurfaceTexture::Outdated => {
+                wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                     self.surface.configure(&self.device, &self.config);
                     return;
                 }
@@ -360,31 +503,117 @@ pub mod native {
         config: ViewportConfig,
         video_slot: Option<LiveVideoSlot>,
         last_seq: u64,
+        has_live_frame: bool,
+        live_w: u32,
+        live_h: u32,
+        visible: Arc<AtomicBool>,
+        ready_tx: Option<(
+            mpsc::SyncSender<Result<EventLoopProxy<ViewportCommand>, String>>,
+            EventLoopProxy<ViewportCommand>,
+        )>,
         window: Option<Arc<Window>>,
         renderer: Option<Nv12Renderer>,
     }
 
-    impl ApplicationHandler for ViewportApp {
+    impl ViewportApp {
+        fn current_title(&self) -> String {
+            if self.has_live_frame {
+                format!("{} ({}×{})", self.config.title, self.live_w, self.live_h)
+            } else {
+                format!("{} — Waiting for phone stream...", self.config.title)
+            }
+        }
+
+        fn frame_interval(&self) -> Duration {
+            let fps = self.config.max_fps.clamp(1, 120) as u64;
+            Duration::from_millis((1000 / fps).max(8))
+        }
+
+        fn hide_window(&mut self, event_loop: &ActiveEventLoop) {
+            if let Some(win) = &self.window {
+                win.set_visible(false);
+            }
+            self.visible.store(false, Ordering::SeqCst);
+            event_loop.set_control_flow(ControlFlow::Wait);
+        }
+    }
+
+    impl ApplicationHandler<ViewportCommand> for ViewportApp {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-            event_loop.set_control_flow(ControlFlow::Poll);
             if self.window.is_none() {
                 let attrs = WindowAttributes::default()
-                    .with_title(self.config.title.clone())
+                    .with_title(self.current_title())
                     .with_inner_size(LogicalSize::new(self.config.width, self.config.height));
-                if let Ok(win) = event_loop.create_window(attrs) {
-                    let arc = Arc::new(win);
-                    let test_frame = Nv12Frame::test_pattern(320, 640);
-                    match Nv12Renderer::new(arc.clone(), &test_frame) {
-                        Ok(r) => self.renderer = Some(r),
-                        Err(err) => eprintln!("wgpu renderer init failed: {err}"),
+                match event_loop.create_window(attrs) {
+                    Ok(win) => {
+                        let arc = Arc::new(win);
+                        let standby = Nv12Frame::waiting_slate(320, 640);
+                        match Nv12Renderer::new(arc.clone(), &standby) {
+                            Ok(r) => {
+                                self.renderer = Some(r);
+                                arc.request_redraw();
+                                self.window = Some(arc);
+                                self.visible.store(true, Ordering::SeqCst);
+                                if let Some((tx, proxy)) = self.ready_tx.take() {
+                                    let _ = tx.send(Ok(proxy));
+                                }
+                                event_loop.set_control_flow(ControlFlow::WaitUntil(
+                                    Instant::now() + self.frame_interval(),
+                                ));
+                            }
+                            Err(err) => {
+                                if let Some((tx, _)) = self.ready_tx.take() {
+                                    let _ = tx.send(Err(err));
+                                } else {
+                                    eprintln!("wgpu renderer init failed: {err}");
+                                }
+                                event_loop.exit();
+                            }
+                        }
                     }
-                    arc.request_redraw();
-                    self.window = Some(arc);
+                    Err(err) => {
+                        if let Some((tx, _)) = self.ready_tx.take() {
+                            let _ = tx.send(Err(format!("create_window: {err}")));
+                        }
+                        event_loop.exit();
+                    }
                 }
             }
         }
 
-        fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        fn user_event(&mut self, event_loop: &ActiveEventLoop, cmd: ViewportCommand) {
+            match cmd {
+                ViewportCommand::Show(next_cfg) => {
+                    let size_changed = next_cfg.width != self.config.width
+                        || next_cfg.height != self.config.height;
+                    self.config = next_cfg;
+                    let title = self.current_title();
+                    if let Some(win) = &self.window {
+                        win.set_title(&title);
+                        if size_changed {
+                            let _ = win.request_inner_size(LogicalSize::new(
+                                self.config.width,
+                                self.config.height,
+                            ));
+                        }
+                        win.set_visible(true);
+                        win.focus_window();
+                        win.request_redraw();
+                    }
+                    self.visible.store(true, Ordering::SeqCst);
+                    event_loop.set_control_flow(ControlFlow::WaitUntil(
+                        Instant::now() + self.frame_interval(),
+                    ));
+                }
+                ViewportCommand::Hide => self.hide_window(event_loop),
+            }
+        }
+
+        fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+            if !self.visible.load(Ordering::SeqCst) {
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
             if let (Some(slot), Some(renderer)) = (&self.video_slot, &mut self.renderer) {
                 let maybe_next = slot
                     .lock()
@@ -393,13 +622,25 @@ pub mod native {
                 if let Some((seq, frame)) = maybe_next {
                     if seq != self.last_seq {
                         self.last_seq = seq;
+                        let title_changed = !self.has_live_frame
+                            || self.live_w != frame.width
+                            || self.live_h != frame.height;
+                        self.has_live_frame = true;
+                        self.live_w = frame.width;
+                        self.live_h = frame.height;
                         renderer.upload_frame(&frame);
                         if let Some(win) = &self.window {
+                            if title_changed {
+                                win.set_title(&self.current_title());
+                            }
                             win.request_redraw();
                         }
                     }
                 }
             }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + self.frame_interval(),
+            ));
         }
 
         fn window_event(
@@ -409,15 +650,17 @@ pub mod native {
             event: WindowEvent,
         ) {
             match event {
-                WindowEvent::CloseRequested => event_loop.exit(),
+                WindowEvent::CloseRequested => self.hide_window(event_loop),
                 WindowEvent::Resized(size) => {
                     if let Some(ref mut r) = self.renderer {
                         r.resize(size.width, size.height);
                     }
                 }
                 WindowEvent::RedrawRequested => {
-                    if let Some(ref mut r) = self.renderer {
-                        r.render();
+                    if self.visible.load(Ordering::SeqCst) {
+                        if let Some(ref mut r) = self.renderer {
+                            r.render();
+                        }
                     }
                 }
                 _ => {}
@@ -426,11 +669,12 @@ pub mod native {
     }
 
     /// Launches the dedicated low-latency native viewport window outside WebView2.
+    /// Prefer `ViewportController::open_or_show` in GUI apps so closing hides and reopens cleanly.
     pub fn run_native_viewport_window(
         config: ViewportConfig,
         video_slot: Option<LiveVideoSlot>,
     ) -> Result<(), String> {
-        let mut builder = EventLoop::builder();
+        let mut builder = EventLoop::<ViewportCommand>::with_user_event();
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::EventLoopBuilderExtWindows;
@@ -441,6 +685,11 @@ pub mod native {
             config,
             video_slot,
             last_seq: 0,
+            has_live_frame: false,
+            live_w: 0,
+            live_h: 0,
+            visible: Arc::new(AtomicBool::new(true)),
+            ready_tx: None,
             window: None,
             renderer: None,
         };
@@ -457,5 +706,9 @@ mod tests {
         let frame = Nv12Frame::test_pattern(320, 640);
         assert_eq!(frame.y_plane.len(), 320 * 640);
         assert_eq!(frame.uv_plane.len(), (320 / 2) * (640 / 2) * 2);
+
+        let slate = Nv12Frame::waiting_slate(320, 640);
+        assert_eq!(slate.y_plane.len(), 320 * 640);
+        assert_eq!(slate.uv_plane.len(), (320 / 2) * (640 / 2) * 2);
     }
 }

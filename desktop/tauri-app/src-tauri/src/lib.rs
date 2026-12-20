@@ -7,17 +7,22 @@ use std::{
 };
 
 use bridge_daemon::{BridgeDaemon, BridgeSnapshot, DaemonConfig};
-use bridge_mirror::{new_live_video_slot, KeymapProfile, LiveVideoSlot, ViewportConfig};
+use bridge_mirror::{
+    new_live_video_slot, viewport::native::ViewportController, KeymapProfile, LiveVideoSlot,
+    ViewportConfig,
+};
 use bridge_protocol::{format_pairing_uri, pb::NotificationAction};
 use bridge_transport::adb::{AdbDevice, AdbManager};
 use qrcode::{render::svg, QrCode};
 use tauri::State;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, Mutex, RwLock};
 
 struct AppState {
     daemon: Arc<RwLock<Arc<BridgeDaemon>>>,
     video_slot: LiveVideoSlot,
+    viewport: ViewportController,
     session_running: Arc<AtomicBool>,
+    shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
 }
 
 #[tauri::command]
@@ -82,16 +87,30 @@ async fn start_daemon_session(
 
     let daemon = Arc::new(BridgeDaemon::with_video_slot(cfg, state.video_slot.clone()));
     *state.daemon.write().await = daemon.clone();
+    let (tx, rx) = watch::channel(false);
+    *state.shutdown_tx.lock().await = Some(tx);
     let running = state.session_running.clone();
+    let shutdown_slot = state.shutdown_tx.clone();
 
     tauri::async_runtime::spawn(async move {
-        if let Err(err) = daemon.serve_single_session().await {
-            eprintln!("MobiDock session ended: {err}");
+        if let Err(err) = daemon.serve_forever(rx).await {
+            eprintln!("MobiDock listener ended: {err}");
         }
+        *shutdown_slot.lock().await = None;
         running.store(false, Ordering::SeqCst);
     });
 
-    Ok("Ready — scan the QR code or tap this PC on MobiDock Android.".into())
+    Ok("Listening — scan the QR code or tap this PC on MobiDock Android.".into())
+}
+
+#[tauri::command]
+async fn stop_daemon_session(state: State<'_, AppState>) -> Result<String, String> {
+    if let Some(tx) = state.shutdown_tx.lock().await.take() {
+        let _ = tx.send(true);
+        Ok("Stopping listener...".into())
+    } else {
+        Ok("Listener is already stopped.".into())
+    }
 }
 
 #[tauri::command]
@@ -181,15 +200,9 @@ async fn launch_native_viewport(
     if let Some(fps) = max_fps {
         cfg.max_fps = fps;
     }
-    let slot = state.video_slot.clone();
-    std::thread::spawn(move || {
-        if let Err(err) =
-            bridge_mirror::viewport::native::run_native_viewport_window(cfg, Some(slot))
-        {
-            eprintln!("Live Screen error: {err}");
-        }
-    });
-    Ok("Live Screen window opened.".to_string())
+    state
+        .viewport
+        .open_or_show(cfg, state.video_slot.clone())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -203,12 +216,15 @@ pub fn run() {
         .manage(AppState {
             daemon: Arc::new(RwLock::new(daemon)),
             video_slot,
+            viewport: ViewportController::new(),
             session_running: Arc::new(AtomicBool::new(false)),
+            shutdown_tx: Arc::new(Mutex::new(None)),
         })
         .invoke_handler(tauri::generate_handler![
             get_bridge_snapshot,
             get_pairing_qr_svg,
             start_daemon_session,
+            stop_daemon_session,
             send_notification_action,
             request_biometric_approval,
             set_gyro_to_mouse,
