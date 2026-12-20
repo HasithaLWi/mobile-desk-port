@@ -1405,7 +1405,7 @@ mod tests {
     async fn daemon_initializes_snapshot_and_keymap() {
         let daemon = BridgeDaemon::new(DaemonConfig::default());
         let snap = daemon.snapshot().await;
-        assert_eq!(snap.version, "0.4.0");
+        assert_eq!(snap.version, "0.4.1");
         assert_eq!(snap.control_port, DEFAULT_CONTROL_PORT);
         assert_eq!(snap.active_keymap, "Default Touch + Keyboard");
         assert!(snap.pairing_uri.starts_with("deskbridge://pair?"));

@@ -36,6 +36,26 @@ interface ScrcpyStatus {
   message: string;
 }
 
+interface DesktopPrefs {
+  close_to_tray: boolean;
+  minimize_to_tray: boolean;
+  auto_start_listener: boolean;
+  start_minimized: boolean;
+  start_with_windows: boolean;
+  inject_input: boolean;
+  sync_clipboard: boolean;
+}
+
+const DEFAULT_PREFS: DesktopPrefs = {
+  close_to_tray: true,
+  minimize_to_tray: false,
+  auto_start_listener: true,
+  start_minimized: false,
+  start_with_windows: false,
+  inject_input: true,
+  sync_clipboard: true,
+};
+
 interface MonitorInfo {
   index: number;
   name: string;
@@ -93,7 +113,7 @@ interface BridgeSnapshot {
 }
 
 const FALLBACK_SNAPSHOT: BridgeSnapshot = {
-  version: "0.4.0",
+  version: "0.4.1",
   listening: false,
   host_ips: ["192.168.1.100"],
   selected_ip: "192.168.1.100",
@@ -175,6 +195,7 @@ export default function App() {
   const [adbHostPort, setAdbHostPort] = useState("");
   const [adbPairCode, setAdbPairCode] = useState("");
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [desktopPrefs, setDesktopPrefs] = useState<DesktopPrefs>(DEFAULT_PREFS);
   const [statusMessage, setStatusMessage] = useState<string>(
     "Ready. Click Start Listening, then scan the QR code from MobiDock on your phone.",
   );
@@ -217,6 +238,13 @@ export default function App() {
     void invoke<AdbEnvStatus>("check_adb_status")
       .then((env) => setAdbEnv(env))
       .catch(() => {});
+    void invoke<DesktopPrefs>("get_desktop_prefs")
+      .then((p) => {
+        setDesktopPrefs(p);
+        setInjectInput(p.inject_input);
+        setSyncClipboard(p.sync_clipboard);
+      })
+      .catch(() => {});
     const timer = window.setInterval(() => {
       void refreshSnapshot();
       void invoke<ScrcpyStatus>("get_scrcpy_status")
@@ -246,6 +274,28 @@ export default function App() {
   useEffect(() => {
     void refreshQr(selectedIp);
   }, [selectedIp, snapshot.control_port, snapshot.udp_port, snapshot.pairing_token]);
+
+  async function updateDesktopPref(patch: Partial<DesktopPrefs>) {
+    const next: DesktopPrefs = { ...desktopPrefs, ...patch };
+    setDesktopPrefs(next);
+    if (!isTauriRuntime()) return;
+    try {
+      const saved = await invoke<DesktopPrefs>("set_desktop_prefs", { prefs: next });
+      setDesktopPrefs(saved);
+      setStatusMessage("Background & startup setting saved.");
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleQuitApp() {
+    if (!isTauriRuntime()) return;
+    try {
+      await invoke("quit_app");
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
 
   async function handleStartListener() {
     if (!isTauriRuntime()) {
@@ -477,7 +527,7 @@ export default function App() {
           <div className="brand">
             <h1>
               MobiDock MobileDesk Bridge
-              <span className="version-pill">v{snapshot.version || "0.4.0"}</span>
+              <span className="version-pill">v{snapshot.version || "0.4.1"}</span>
             </h1>
             <p>Private local bridge between your Android phone and Windows PC</p>
           </div>
@@ -826,11 +876,62 @@ export default function App() {
       </section>
 
       <section className="card">
+        <h2>Background &amp; Startup</h2>
+        <div className="grid">
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={desktopPrefs.close_to_tray}
+              onChange={(e) => void updateDesktopPref({ close_to_tray: e.target.checked })}
+            />
+            Keep running in system tray when closing (X)
+          </label>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={desktopPrefs.minimize_to_tray}
+              onChange={(e) => void updateDesktopPref({ minimize_to_tray: e.target.checked })}
+            />
+            Hide to system tray when minimizing
+          </label>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={desktopPrefs.auto_start_listener}
+              onChange={(e) => void updateDesktopPref({ auto_start_listener: e.target.checked })}
+            />
+            Auto-start listener when MobiDock opens
+          </label>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={desktopPrefs.start_with_windows}
+              onChange={(e) => void updateDesktopPref({ start_with_windows: e.target.checked })}
+            />
+            Start with Windows (minimized to tray)
+          </label>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={desktopPrefs.start_minimized}
+              onChange={(e) => void updateDesktopPref({ start_minimized: e.target.checked })}
+            />
+            Always start minimized to tray
+          </label>
+          <div className="row">
+            <button className="btn btn-secondary btn-small" onClick={() => void handleQuitApp()}>
+              Quit MobiDock Completely
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section className="card">
         <h2>About &amp; Developer Credits</h2>
         <div className="credits-row">
           <img src={mobidockWordmark} alt="MobiDock logo" className="credits-wordmark" />
           <div className="meta">
-            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.4.0"}</strong>
+            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.4.1"}</strong>
             <br />
             Developer: <strong>HasithaLWi (Hasitha Wijesinghe)</strong> · Team:{" "}
             <strong>Zentinova</strong>

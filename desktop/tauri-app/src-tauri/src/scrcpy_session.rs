@@ -134,6 +134,7 @@ impl ScrcpyController {
             .map_err(|e| format!("adb push scrcpy-server failed: {e}"))?;
 
         let opts = ScrcpyLaunchOptions {
+            server_version: "3.1".into(),
             scid: 0x3A21_4401,
             max_size: max_size.clamp(480, 1920),
             max_fps: max_fps.clamp(15, 120),

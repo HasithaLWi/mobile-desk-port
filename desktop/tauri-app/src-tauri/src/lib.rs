@@ -1,6 +1,7 @@
 mod scrcpy_session;
 
 use std::{
+    fs,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -18,8 +19,67 @@ use bridge_transport::adb::{check_adb_environment, AdbDevice, AdbEnvironmentStat
 use bridge_win_native::capture::{list_monitors as win_list_monitors, MonitorInfo};
 use qrcode::{render::svg, QrCode};
 use scrcpy_session::{ScrcpyController, ScrcpyStatus};
-use tauri::State;
+use serde::{Deserialize, Serialize};
+use tauri::{
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, State, WindowEvent,
+};
+use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::{watch, Mutex, RwLock};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopPrefs {
+    pub close_to_tray: bool,
+    pub minimize_to_tray: bool,
+    pub auto_start_listener: bool,
+    pub start_minimized: bool,
+    pub start_with_windows: bool,
+    pub inject_input: bool,
+    pub sync_clipboard: bool,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            close_to_tray: true,
+            minimize_to_tray: false,
+            auto_start_listener: true,
+            start_minimized: false,
+            start_with_windows: false,
+            inject_input: true,
+            sync_clipboard: true,
+        }
+    }
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|base| PathBuf::from(base).join("MobiDock").join("desktop_prefs.json"))
+}
+
+fn load_prefs() -> DesktopPrefs {
+    let Some(path) = prefs_path() else {
+        return DesktopPrefs::default();
+    };
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_prefs(prefs: &DesktopPrefs) {
+    let Some(path) = prefs_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(prefs) {
+        let _ = fs::write(path, json);
+    }
+}
 
 struct AppState {
     daemon: Arc<RwLock<Arc<BridgeDaemon>>>,
@@ -28,6 +88,127 @@ struct AppState {
     scrcpy: ScrcpyController,
     session_running: Arc<AtomicBool>,
     shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    prefs: Arc<std::sync::Mutex<DesktopPrefs>>,
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+async fn spawn_listener(
+    daemon_slot: Arc<RwLock<Arc<BridgeDaemon>>>,
+    video_slot: LiveVideoSlot,
+    session_running: Arc<AtomicBool>,
+    shutdown_slot: Arc<Mutex<Option<watch::Sender<bool>>>>,
+    inject_input: bool,
+    sync_clipboard: bool,
+    receive_dir: Option<String>,
+) -> String {
+    if session_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return "Listening for your phone.".into();
+    }
+
+    let mut cfg = DaemonConfig::default();
+    cfg.bind_ip = "0.0.0.0".into();
+    cfg.advertise_mdns = true;
+    cfg.inject_input = inject_input;
+    cfg.sync_clipboard = sync_clipboard;
+    cfg.receive_dir = receive_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|home| PathBuf::from(home).join("Downloads").join("MobiDock"))
+        });
+    cfg.identity_path = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|base| PathBuf::from(base).join("MobiDock").join("identity.key"));
+
+    let daemon = Arc::new(BridgeDaemon::with_video_slot(cfg, video_slot));
+    *daemon_slot.write().await = daemon.clone();
+    let (tx, rx) = watch::channel(false);
+    *shutdown_slot.lock().await = Some(tx);
+
+    tauri::async_runtime::spawn(async move {
+        if let Err(err) = daemon.serve_forever(rx).await {
+            eprintln!("MobiDock listener ended: {err}");
+        }
+        *shutdown_slot.lock().await = None;
+        session_running.store(false, Ordering::SeqCst);
+    });
+
+    "Listening — scan the QR code or tap this PC on MobiDock Android.".into()
+}
+
+fn open_viewport_for_app(app: &AppHandle, virtual_display: bool) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let mut cfg = ViewportConfig::default();
+    cfg.virtual_display = virtual_display;
+    cfg.title = if virtual_display {
+        "MobiDock Extended Display".into()
+    } else {
+        "MobiDock Live Screen".into()
+    };
+    cfg.width = if virtual_display { 1280 } else { 540 };
+    cfg.height = if virtual_display { 720 } else { 960 };
+    cfg.max_fps = 60;
+
+    let daemon_ref = state.daemon.clone();
+    let scrcpy_ref = state.scrcpy.clone();
+    let on_remote_input: bridge_mirror::viewport::native::RemoteInputCallback =
+        Arc::new(move |cmd| {
+            if scrcpy_ref.send_remote_input(&cmd) {
+                return;
+            }
+            if let Ok(guard) = daemon_ref.try_read() {
+                let _ = guard.send_remote_input(cmd);
+            }
+        });
+    state
+        .viewport
+        .open_or_show(cfg, state.video_slot.clone(), Some(on_remote_input))
+}
+
+#[tauri::command]
+async fn get_desktop_prefs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DesktopPrefs, String> {
+    let mut prefs = state
+        .prefs
+        .lock()
+        .map_err(|_| "prefs lock poisoned".to_string())?
+        .clone();
+    prefs.start_with_windows = app.autolaunch().is_enabled().unwrap_or(prefs.start_with_windows);
+    Ok(prefs)
+}
+
+#[tauri::command]
+async fn set_desktop_prefs(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    prefs: DesktopPrefs,
+) -> Result<DesktopPrefs, String> {
+    let autolaunch = app.autolaunch();
+    if prefs.start_with_windows {
+        autolaunch.enable().map_err(|e| format!("autostart enable: {e}"))?;
+    } else {
+        let _ = autolaunch.disable();
+    }
+    let mut saved = prefs.clone();
+    saved.start_with_windows = autolaunch.is_enabled().unwrap_or(prefs.start_with_windows);
+    save_prefs(&saved);
+    if let Ok(mut guard) = state.prefs.lock() {
+        *guard = saved.clone();
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -69,46 +250,21 @@ async fn start_daemon_session(
     sync_clipboard: bool,
     receive_dir: Option<String>,
 ) -> Result<String, String> {
-    if state
-        .session_running
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Ok("Listening for your phone.".into());
+    if let Ok(mut guard) = state.prefs.lock() {
+        guard.inject_input = inject_input;
+        guard.sync_clipboard = sync_clipboard;
+        save_prefs(&guard);
     }
-
-    let mut cfg = DaemonConfig::default();
-    cfg.bind_ip = "0.0.0.0".into();
-    cfg.advertise_mdns = true;
-    cfg.inject_input = inject_input;
-    cfg.sync_clipboard = sync_clipboard;
-    cfg.receive_dir = receive_dir
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .map(|home| PathBuf::from(home).join("Downloads").join("MobiDock"))
-        });
-    cfg.identity_path = std::env::var_os("APPDATA")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|base| PathBuf::from(base).join("MobiDock").join("identity.key"));
-
-    let daemon = Arc::new(BridgeDaemon::with_video_slot(cfg, state.video_slot.clone()));
-    *state.daemon.write().await = daemon.clone();
-    let (tx, rx) = watch::channel(false);
-    *state.shutdown_tx.lock().await = Some(tx);
-    let running = state.session_running.clone();
-    let shutdown_slot = state.shutdown_tx.clone();
-
-    tauri::async_runtime::spawn(async move {
-        if let Err(err) = daemon.serve_forever(rx).await {
-            eprintln!("MobiDock listener ended: {err}");
-        }
-        *shutdown_slot.lock().await = None;
-        running.store(false, Ordering::SeqCst);
-    });
-
-    Ok("Listening — scan the QR code or tap this PC on MobiDock Android.".into())
+    Ok(spawn_listener(
+        state.daemon.clone(),
+        state.video_slot.clone(),
+        state.session_running.clone(),
+        state.shutdown_tx.clone(),
+        inject_input,
+        sync_clipboard,
+        receive_dir,
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -282,6 +438,7 @@ async fn get_default_keymap() -> Result<KeymapProfile, String> {
 
 #[tauri::command]
 async fn launch_native_viewport(
+    app: AppHandle,
     state: State<'_, AppState>,
     virtual_display: bool,
     width: Option<u32>,
@@ -308,7 +465,6 @@ async fn launch_native_viewport(
     let scrcpy_ref = state.scrcpy.clone();
     let on_remote_input: bridge_mirror::viewport::native::RemoteInputCallback =
         Arc::new(move |cmd| {
-            // Prefer low-latency scrcpy-server control socket when Pro Mode is active.
             if scrcpy_ref.send_remote_input(&cmd) {
                 return;
             }
@@ -316,9 +472,20 @@ async fn launch_native_viewport(
                 let _ = guard.send_remote_input(cmd);
             }
         });
+    let _ = app;
     state
         .viewport
         .open_or_show(cfg, state.video_slot.clone(), Some(on_remote_input))
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.scrcpy.stop();
+    if let Some(tx) = state.shutdown_tx.lock().await.take() {
+        let _ = tx.send(true);
+    }
+    app.exit(0);
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -328,7 +495,19 @@ pub fn run() {
         DaemonConfig::default(),
         video_slot.clone(),
     ));
+    let initial_prefs = load_prefs();
+    let launched_minimized = std::env::args().any(|a| a == "--minimized");
+
     tauri::Builder::default()
+        // single-instance MUST be registered first so launching a second copy focuses this one.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            show_main_window(app);
+        }))
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .args(["--minimized"])
+                .build(),
+        )
         .manage(AppState {
             daemon: Arc::new(RwLock::new(daemon)),
             video_slot,
@@ -336,8 +515,194 @@ pub fn run() {
             scrcpy: ScrcpyController::new(),
             session_running: Arc::new(AtomicBool::new(false)),
             shutdown_tx: Arc::new(Mutex::new(None)),
+            prefs: Arc::new(std::sync::Mutex::new(initial_prefs.clone())),
+        })
+        .setup(move |app| {
+            let handle = app.handle();
+            let autostart_enabled = handle.autolaunch().is_enabled().unwrap_or(false);
+
+            let show_item = MenuItem::with_id(handle, "show", "Show MobiDock", true, None::<&str>)?;
+            let live_item =
+                MenuItem::with_id(handle, "live", "Open Live Screen", true, None::<&str>)?;
+            let listen_item = MenuItem::with_id(
+                handle,
+                "toggle_listen",
+                "Start / Stop Listening",
+                true,
+                None::<&str>,
+            )?;
+            let autostart_item = CheckMenuItem::with_id(
+                handle,
+                "autostart",
+                "Start with Windows",
+                true,
+                autostart_enabled,
+                None::<&str>,
+            )?;
+            let sep = PredefinedMenuItem::separator(handle)?;
+            let quit_item = MenuItem::with_id(handle, "quit", "Quit MobiDock", true, None::<&str>)?;
+
+            let menu = Menu::with_items(
+                handle,
+                &[
+                    &show_item,
+                    &live_item,
+                    &listen_item,
+                    &autostart_item,
+                    &sep,
+                    &quit_item,
+                ],
+            )?;
+
+            let autostart_item_cb = autostart_item.clone();
+            let mut tray_builder = TrayIconBuilder::new()
+                .tooltip("MobiDock MobileDesk Bridge")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show" => show_main_window(app),
+                    "live" => {
+                        let _ = open_viewport_for_app(app, false);
+                    }
+                    "toggle_listen" => {
+                        let app_clone = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let state = app_clone.state::<AppState>();
+                            if state.session_running.load(Ordering::SeqCst) {
+                                if let Some(tx) = state.shutdown_tx.lock().await.take() {
+                                    let _ = tx.send(true);
+                                }
+                            } else {
+                                let (inject, clip) = state
+                                    .prefs
+                                    .lock()
+                                    .map(|p| (p.inject_input, p.sync_clipboard))
+                                    .unwrap_or((true, true));
+                                let _ = spawn_listener(
+                                    state.daemon.clone(),
+                                    state.video_slot.clone(),
+                                    state.session_running.clone(),
+                                    state.shutdown_tx.clone(),
+                                    inject,
+                                    clip,
+                                    None,
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                    "autostart" => {
+                        let al = app.autolaunch();
+                        let next = !al.is_enabled().unwrap_or(false);
+                        if next {
+                            let _ = al.enable();
+                        } else {
+                            let _ = al.disable();
+                        }
+                        let state = app.state::<AppState>();
+                        let effective = al.is_enabled().unwrap_or(next);
+                        let _ = autostart_item_cb.set_checked(effective);
+                        if let Ok(mut guard) = state.prefs.lock() {
+                            guard.start_with_windows = effective;
+                            save_prefs(&guard);
+                        }
+                    }
+                    "quit" => {
+                        let state = app.state::<AppState>();
+                        state.scrcpy.stop();
+                        if let Ok(mut guard) = state.shutdown_tx.try_lock() {
+                            if let Some(tx) = guard.take() {
+                                let _ = tx.send(true);
+                            }
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            tray_builder.build(app)?;
+
+            // Honor minimized launch (e.g. Windows startup --minimized or user preference).
+            if launched_minimized || initial_prefs.start_minimized {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
+            // Auto-start the LAN listener so the phone can connect immediately without clicking.
+            if initial_prefs.auto_start_listener {
+                let state = app.state::<AppState>();
+                let daemon_slot = state.daemon.clone();
+                let video_slot = state.video_slot.clone();
+                let running = state.session_running.clone();
+                let shutdown_slot = state.shutdown_tx.clone();
+                let inject = initial_prefs.inject_input;
+                let clip = initial_prefs.sync_clipboard;
+                tauri::async_runtime::spawn(async move {
+                    let _ = spawn_listener(
+                        daemon_slot,
+                        video_slot,
+                        running,
+                        shutdown_slot,
+                        inject,
+                        clip,
+                        None,
+                    )
+                    .await;
+                });
+            }
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    let close_to_tray = window
+                        .app_handle()
+                        .state::<AppState>()
+                        .prefs
+                        .lock()
+                        .map(|p| p.close_to_tray)
+                        .unwrap_or(true);
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                WindowEvent::Resized(_) => {
+                    let minimize_to_tray = window
+                        .app_handle()
+                        .state::<AppState>()
+                        .prefs
+                        .lock()
+                        .map(|p| p.minimize_to_tray)
+                        .unwrap_or(false);
+                    if minimize_to_tray && window.is_minimized().unwrap_or(false) {
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
+            }
         })
         .invoke_handler(tauri::generate_handler![
+            get_desktop_prefs,
+            set_desktop_prefs,
             get_bridge_snapshot,
             get_pairing_qr_svg,
             start_daemon_session,
@@ -356,7 +721,8 @@ pub fn run() {
             pair_adb_wireless,
             connect_adb_wireless,
             get_default_keymap,
-            launch_native_viewport
+            launch_native_viewport,
+            quit_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running MobiDock MobileDesk Bridge");
