@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading 'v' (e.g. 0.1.4)"
+        description: "Release version without leading 'v' (e.g. 0.1.5)"
         required: true
-        default: "0.1.4"
+        default: "0.1.5"
         type: string
       prerelease:
         description: "Mark release as pre-release"
@@ -16,7 +16,7 @@ on:
       release_notes:
         description: "Optional extra highlights for the release description"
         required: false
-        default: "Phase 4: Easy QR & mDNS pairing, Android 15 edge-to-edge safe insets, landscape & customizable fullscreen mode, Camera2 webcam + Mic PCM16 streaming, real launcher icons, and release signing."
+        default: "MobiDock MobileDesk Bridge by HasithaLWi (Hasitha Wijesinghe) / Zentinova: One-tap MediaProjection screen sharing, Light-default high-contrast UI, padded MobiDock icons, Play-Protect-friendly Standard + Full editions, motion sensors, and biometric approval."
         type: string
 
 permissions:
@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   build-android:
-    name: Build Android APK (v${{ inputs.version }})
+    name: Build Android APKs (Standard + Full v${{ inputs.version }})
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -53,37 +53,35 @@ jobs:
           sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Decode optional release keystore from secrets
-        id: keystore
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/deskbridge-release.jks"
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/deskbridge-release.jks" >> "$GITHUB_ENV"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/mobidock-release.jks"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/mobidock-release.jks" >> "$GITHUB_ENV"
           else
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::ANDROID_KEYSTORE_BASE64 secret not set; APK will use debug signing."
+            echo "::notice::ANDROID_KEYSTORE_BASE64 secret not set; APKs will use debug signing."
           fi
 
       - name: Ensure gradlew is executable
         run: chmod +x android/gradlew
 
-      - name: Build Android release APK
+      - name: Build Android Standard and Full release APKs
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./android/gradlew -p android :core-protocol:test :app:assembleRelease --no-daemon --stacktrace
+        run: ./android/gradlew -p android :core-protocol:test :app:assembleStandardRelease :app:assembleFullRelease --no-daemon --stacktrace
 
-      - name: Stage versioned APK
+      - name: Stage versioned APKs
         shell: bash
         run: |
           mkdir -p dist-release
-          cp android/app/build/outputs/apk/release/app-release.apk "dist-release/DeskBridge-Android-v${{ inputs.version }}.apk"
+          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk "dist-release/MobiDock-Android-Standard-v${{ inputs.version }}.apk"
+          cp android/app/build/outputs/apk/full/release/app-full-release.apk "dist-release/MobiDock-Android-Full-v${{ inputs.version }}.apk"
 
-      - name: Upload Android release artifact
+      - name: Upload Android release artifacts
         uses: actions/upload-artifact@v6
         with:
           name: release-android
@@ -91,7 +89,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows Desktop (v${{ inputs.version }})
+    name: Build Windows Desktop Installer & EXE (v${{ inputs.version }})
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -121,17 +119,21 @@ jobs:
         working-directory: desktop/tauri-app
         run: npm ci
 
-      - name: Build Tauri v2 desktop binary (no bundle)
+      - name: Build Tauri v2 desktop executable and NSIS installer
         working-directory: desktop/tauri-app
-        run: npm run tauri -- build --no-bundle
+        run: npm run tauri -- build
 
-      - name: Stage versioned Windows executable
+      - name: Stage versioned Windows artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-release | Out-Null
-          Copy-Item "desktop/tauri-app/src-tauri/target/release/deskbridge-tauri.exe" "dist-release/DeskBridge-Windows-v${{ inputs.version }}.exe"
+          Copy-Item "desktop/tauri-app/src-tauri/target/release/deskbridge-tauri.exe" "dist-release/MobiDock-Windows-v${{ inputs.version }}.exe"
+          $setup = Get-ChildItem "desktop/tauri-app/src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if ($setup) {
+            Copy-Item $setup.FullName "dist-release/MobiDock-Windows-v${{ inputs.version }}-setup.exe"
+          }
 
-      - name: Upload Windows release artifact
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v6
         with:
           name: release-windows
@@ -148,13 +150,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Download Android artifact
+      - name: Download Android artifacts
         uses: actions/download-artifact@v8
         with:
           name: release-android
           path: release-assets
 
-      - name: Download Windows artifact
+      - name: Download Windows artifacts
         uses: actions/download-artifact@v8
         with:
           name: release-windows
@@ -166,19 +168,22 @@ jobs:
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat <<EOF > ../RELEASE_BODY.md
-          ## DeskBridge v${{ inputs.version }}
+          ## MobiDock MobileDesk Bridge v${{ inputs.version }}
+          **Developer:** HasithaLWi (Hasitha Wijesinghe) · **Team:** Zentinova
 
           ${{ inputs.release_notes }}
 
-          ### Artifacts
-          - \`DeskBridge-Windows-v${{ inputs.version }}.exe\` — Windows Desktop Control Hub + native wgpu viewport
-          - \`DeskBridge-Android-v${{ inputs.version }}.apk\` — Android Companion App (API 26+)
+          ### Downloads
+          - \`MobiDock-Windows-v${{ inputs.version }}-setup.exe\` — Windows Installer (NSIS)
+          - \`MobiDock-Windows-v${{ inputs.version }}.exe\` — Standalone Windows executable
+          - \`MobiDock-Android-Standard-v${{ inputs.version }}.apk\` — Recommended for direct install (no Notification Access permission, avoids Play Protect fraud-block trigger)
+          - \`MobiDock-Android-Full-v${{ inputs.version }}.apk\` — Includes Notification Mirroring (install via \`adb install\`)
           - \`SHA256SUMS.txt\` — Integrity verification hashes
 
-          ### Android Install Note (Google Play Protect)
-          Because this app declares \`NotificationListenerService\` for notification mirroring, sideloading via a file manager on Android 14–16 may trigger **Play Protect Enhanced Fraud Protection**. Recommended install methods:
-          1. \`adb install DeskBridge-Android-v${{ inputs.version }}.apk\` (bypasses browser/file-manager fraud check)
-          2. Configure repository secrets (\`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, \`ANDROID_KEY_PASSWORD\`) for consistent release signing.
+          ### Google Play Protect Note
+          - If installing the **Full** edition, use \`adb install MobiDock-Android-Full-v${{ inputs.version }}.apk\`.
+          - For **direct phone installs**, use the **Standard** edition.
+          - For permanent zero-warning distribution, configure release keystore secrets (\`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, \`ANDROID_KEY_PASSWORD\`) and publish via Google Play Internal Testing.
 
           ### Checksums
           \`\`\`
@@ -190,7 +195,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ inputs.version }}
-          name: DeskBridge v${{ inputs.version }}
+          name: MobiDock MobileDesk Bridge v${{ inputs.version }}
           body_path: RELEASE_BODY.md
           generate_release_notes: true
           prerelease: ${{ inputs.prerelease }}

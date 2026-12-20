@@ -1,6 +1,7 @@
 package dev.deskbridge.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -20,7 +22,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.unit.dp
@@ -32,13 +33,15 @@ fun TouchpadSurface(
     modifier: Modifier = Modifier,
     onInputPacket: (InputPacket) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(260.dp)
+                .height(240.dp)
                 .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xFF131A26))
+                .background(cs.surfaceVariant)
+                .border(1.dp, cs.outline, RoundedCornerShape(16.dp))
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         awaitFirstDown(requireUnconsumed = false)
@@ -86,8 +89,8 @@ fun TouchpadSurface(
             contentAlignment = Alignment.Center,
         ) {
             Text(
-                text = "1-finger drag: Move | Tap: Left Click\n2-finger drag: Scroll | 2-finger tap: Right Click",
-                color = Color(0xFF94A3B8),
+                text = "1-finger drag: Move • Tap: Left Click\n2-finger drag: Scroll • 2-finger tap: Right Click",
+                color = cs.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
@@ -135,8 +138,10 @@ private fun QuickKeyButton(
     modifier: Modifier,
     onInputPacket: (InputPacket) -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     OutlinedButton(
         modifier = modifier,
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
         onClick = {
             onInputPacket(InputPacket(kind = InputPacketKind.KEY_ACTION, buttons = 1, code = vkCode))
             onInputPacket(InputPacket(kind = InputPacketKind.KEY_ACTION, buttons = 0, code = vkCode))

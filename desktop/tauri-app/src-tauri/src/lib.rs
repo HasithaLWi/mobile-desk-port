@@ -41,7 +41,7 @@ async fn get_pairing_qr_svg(
         snap.control_port,
         snap.udp_port,
         &snap.pairing_token,
-        "Windows Desktop",
+        "MobiDock PC",
     );
     let code = QrCode::new(uri.as_bytes()).map_err(|e| format!("qr encode: {e}"))?;
     let svg_markup = code
@@ -64,7 +64,7 @@ async fn start_daemon_session(
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
     {
-        return Ok("Session listener is already active.".into());
+        return Ok("Listening for your phone.".into());
     }
 
     let mut cfg = DaemonConfig::default();
@@ -77,7 +77,7 @@ async fn start_daemon_session(
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("USERPROFILE")
-                .map(|home| PathBuf::from(home).join("Downloads").join("DeskBridge"))
+                .map(|home| PathBuf::from(home).join("Downloads").join("MobiDock"))
         });
 
     let daemon = Arc::new(BridgeDaemon::with_video_slot(cfg, state.video_slot.clone()));
@@ -86,12 +86,12 @@ async fn start_daemon_session(
 
     tauri::async_runtime::spawn(async move {
         if let Err(err) = daemon.serve_single_session().await {
-            eprintln!("DeskBridge session ended: {err}");
+            eprintln!("MobiDock session ended: {err}");
         }
         running.store(false, Ordering::SeqCst);
     });
 
-    Ok("DeskBridge listener & mDNS started on TCP 47200 / UDP 47201.".into())
+    Ok("Ready — scan the QR code or tap this PC on MobiDock Android.".into())
 }
 
 #[tauri::command]
@@ -107,7 +107,29 @@ async fn send_notification_action(
         action_label,
         reply_text: reply_text.unwrap_or_default(),
     })?;
-    Ok("Notification action queued.".into())
+    Ok("Notification action sent.".into())
+}
+
+#[tauri::command]
+async fn request_biometric_approval(
+    state: State<'_, AppState>,
+    action_label: Option<String>,
+) -> Result<String, String> {
+    let daemon = state.daemon.read().await.clone();
+    let label = action_label.unwrap_or_else(|| "Confirm sensitive PC action".into());
+    let req_id = daemon.request_biometric_approval(label).await?;
+    Ok(format!("Approval prompt sent to phone ({req_id})."))
+}
+
+#[tauri::command]
+async fn set_gyro_to_mouse(state: State<'_, AppState>, enabled: bool) -> Result<String, String> {
+    let daemon = state.daemon.read().await.clone();
+    daemon.set_gyro_to_mouse(enabled).await;
+    Ok(if enabled {
+        "Motion-to-mouse enabled.".into()
+    } else {
+        "Motion-to-mouse disabled.".into()
+    })
 }
 
 #[tauri::command]
@@ -145,6 +167,11 @@ async fn launch_native_viewport(
 ) -> Result<String, String> {
     let mut cfg = ViewportConfig::default();
     cfg.virtual_display = virtual_display;
+    cfg.title = if virtual_display {
+        "MobiDock Extended Display".into()
+    } else {
+        "MobiDock Live Screen".into()
+    };
     if let Some(w) = width {
         cfg.width = w;
     }
@@ -155,19 +182,14 @@ async fn launch_native_viewport(
         cfg.max_fps = fps;
     }
     let slot = state.video_slot.clone();
-    let label = if virtual_display {
-        "virtual display"
-    } else {
-        "live video / mirror"
-    };
     std::thread::spawn(move || {
         if let Err(err) =
             bridge_mirror::viewport::native::run_native_viewport_window(cfg, Some(slot))
         {
-            eprintln!("Native viewport error: {err}");
+            eprintln!("Live Screen error: {err}");
         }
     });
-    Ok(format!("Launched native wgpu {label} viewport window."))
+    Ok("Live Screen window opened.".to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -188,6 +210,8 @@ pub fn run() {
             get_pairing_qr_svg,
             start_daemon_session,
             send_notification_action,
+            request_biometric_approval,
+            set_gyro_to_mouse,
             list_adb_devices,
             pair_adb_wireless,
             connect_adb_wireless,
@@ -195,5 +219,5 @@ pub fn run() {
             launch_native_viewport
         ])
         .run(tauri::generate_context!())
-        .expect("error while running DeskBridge Tauri application");
+        .expect("error while running MobiDock MobileDesk Bridge");
 }

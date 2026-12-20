@@ -16,14 +16,15 @@ import android.os.HandlerThread
 import dev.deskbridge.protocol.VideoCodec
 import dev.deskbridge.protocol.VideoFrameHeader
 import java.io.ByteArrayOutputStream
+import kotlin.math.abs
 
 /**
  * Streams Android Camera2 frames encoded as JPEG inside [VideoFrameHeader] payloads over Channel.VIDEO.
- * Compatible directly with Rust's pure-Rust `zune-jpeg` decoder + `wgpu` viewport + shared-memory webcam.
+ * Selects the nearest supported `YUV_420_888` resolution and reports sent frame count for live UI feedback.
  */
 class CameraStreamer(
     private val context: Context,
-    private val onEncodedFrame: (ByteArray) -> Unit,
+    private val onEncodedFrame: (ByteArray, Int, Int, Int) -> Unit,
     private val onError: (String) -> Unit,
 ) {
     private var thread: HandlerThread? = null
@@ -32,9 +33,10 @@ class CameraStreamer(
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var lastFrameMs: Long = 0L
+    private var framesSent: Int = 0
 
     @SuppressLint("MissingPermission")
-    fun start(width: Int = 640, height: Int = 480, targetFps: Int = 15, frontCamera: Boolean = false) {
+    fun start(preferredW: Int = 640, preferredH: Int = 480, targetFps: Int = 15, frontCamera: Boolean = false) {
         stop()
         val mgr = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val targetFacing = if (frontCamera) {
@@ -49,11 +51,21 @@ class CameraStreamer(
             return
         }
 
-        val minIntervalMs = (1000L / targetFps.coerceIn(1, 30))
-        val bgThread = HandlerThread("DeskBridgeCamera").apply { start() }
+        val chars = mgr.getCameraCharacteristics(cameraId)
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val supported = map?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+        val chosen = supported
+            .filter { it.width <= 1280 && it.height <= 960 }
+            .minByOrNull { abs(it.width - preferredW) + abs(it.height - preferredH) }
+        val width = chosen?.width ?: preferredW
+        val height = chosen?.height ?: preferredH
+
+        val minIntervalMs = 1000L / targetFps.coerceIn(1, 30)
+        val bgThread = HandlerThread("MobiDockCamera").apply { start() }
         val bgHandler = Handler(bgThread.looper)
         thread = bgThread
         handler = bgHandler
+        framesSent = 0
 
         val reader = ImageReader.newInstance(width, height, ImageFormat.YUV_420_888, 2)
         imageReader = reader
@@ -73,7 +85,8 @@ class CameraStreamer(
                     height = image.height,
                     ptsUs = System.nanoTime() / 1_000L,
                 ).encode()
-                onEncodedFrame(hdr + out.toByteArray())
+                framesSent += 1
+                onEncodedFrame(hdr + out.toByteArray(), framesSent, image.width, image.height)
             } catch (t: Throwable) {
                 onError("Camera frame error: ${t.message}")
             } finally {
@@ -101,7 +114,7 @@ class CameraStreamer(
                                 }
 
                                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                                    onError("Camera session configuration failed")
+                                    onError("Camera session configuration failed (${width}x${height})")
                                 }
                             },
                             bgHandler,
@@ -113,7 +126,7 @@ class CameraStreamer(
                     }
 
                     override fun onError(device: CameraDevice, error: Int) {
-                        onError("Camera2 error code: $error")
+                        onError("Camera error code: $error")
                         stop()
                     }
                 },
@@ -149,22 +162,28 @@ class CameraStreamer(
         val vPlane = image.planes[2]
 
         val yBuf = yPlane.buffer
+        val yCap = yBuf.capacity()
         var pos = 0
         for (row in 0 until height) {
             val rowStart = row * yPlane.rowStride
             for (col in 0 until width) {
-                nv21[pos++] = yBuf.get(rowStart + col * yPlane.pixelStride)
+                val idx = rowStart + col * yPlane.pixelStride
+                nv21[pos++] = if (idx < yCap) yBuf.get(idx) else 0
             }
         }
 
         val uBuf = uPlane.buffer
         val vBuf = vPlane.buffer
+        val uCap = uBuf.capacity()
+        val vCap = vBuf.capacity()
         for (row in 0 until height / 2) {
             val uRow = row * uPlane.rowStride
             val vRow = row * vPlane.rowStride
             for (col in 0 until width / 2) {
-                nv21[pos++] = vBuf.get(vRow + col * vPlane.pixelStride)
-                nv21[pos++] = uBuf.get(uRow + col * uPlane.pixelStride)
+                val vi = vRow + col * vPlane.pixelStride
+                val ui = uRow + col * uPlane.pixelStride
+                if (pos < nv21.size) nv21[pos++] = if (vi < vCap) vBuf.get(vi) else 128.toByte()
+                if (pos < nv21.size) nv21[pos++] = if (ui < uCap) uBuf.get(ui) else 128.toByte()
             }
         }
         return nv21

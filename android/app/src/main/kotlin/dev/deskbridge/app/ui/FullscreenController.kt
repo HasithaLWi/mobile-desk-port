@@ -2,6 +2,7 @@ package dev.deskbridge.app.ui
 
 import android.content.Context
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -23,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -37,7 +39,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.unit.dp
@@ -45,11 +46,11 @@ import androidx.compose.ui.unit.sp
 import dev.deskbridge.protocol.InputPacket
 import dev.deskbridge.protocol.InputPacketKind
 
-enum class FullscreenPreset(val label: String) {
-    FULL_TOUCHPAD("Full Touchpad"),
-    FULL_KEYBOARD("Full Keyboard"),
-    SPLIT_KB_TOUCHPAD("Keyboard + Pad"),
-    CUSTOM("Custom"),
+enum class FullscreenPreset(val label: String, val shortLabel: String) {
+    FULL_TOUCHPAD("Full Touchpad", "Pad"),
+    FULL_KEYBOARD("Full Keyboard", "Keys"),
+    SPLIT_KB_TOUCHPAD("Keyboard + Pad", "Split"),
+    CUSTOM("Custom", "Custom"),
 }
 
 data class FullscreenLayoutConfig(
@@ -63,7 +64,7 @@ data class FullscreenLayoutConfig(
 )
 
 object FullscreenPrefs {
-    private const val PREF_NAME = "deskbridge_fullscreen_prefs"
+    private const val PREF_NAME = "mobidock_fullscreen_prefs"
 
     fun load(context: Context): FullscreenLayoutConfig {
         val sp = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -132,17 +133,17 @@ fun FullscreenControllerOverlay(
     onTapKey: (UInt) -> Unit,
     onExit: () -> Unit,
 ) {
+    val cs = MaterialTheme.colorScheme
     var showCustomizer by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF070A0F))
+            .background(cs.background)
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Compact floating toolbar
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -150,19 +151,22 @@ fun FullscreenControllerOverlay(
         ) {
             OutlinedButton(
                 onClick = onExit,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             ) { Text("Exit", fontSize = 12.sp) }
             OutlinedButton(
                 onClick = { showCustomizer = !showCustomizer },
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             ) { Text(if (showCustomizer) "Done" else "Customize", fontSize = 12.sp) }
             OutlinedButton(
                 onClick = onToggleLandscape,
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             ) { Text(if (config.lockLandscape) "Portrait" else "Landscape", fontSize = 12.sp) }
             Text(
                 text = config.preset.label,
-                color = Color(0xFF94A3B8),
+                color = cs.onSurfaceVariant,
                 fontSize = 12.sp,
                 modifier = Modifier.padding(start = 4.dp),
             )
@@ -251,7 +255,7 @@ private fun FullscreenCustomizerPanel(
                     FilterChip(
                         selected = config.preset == preset,
                         onClick = { onConfigChange(FullscreenPrefs.applyPreset(config, preset)) },
-                        label = { Text(preset.label, fontSize = 11.sp) },
+                        label = { Text(preset.shortLabel, fontSize = 12.sp) },
                     )
                 }
             }
@@ -291,10 +295,12 @@ fun RawTouchpadArea(
     onInputPacket: (InputPacket) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val cs = MaterialTheme.colorScheme
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF131A26))
+            .background(cs.surfaceVariant)
+            .border(1.dp, cs.outline, RoundedCornerShape(14.dp))
             .pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false)
@@ -339,7 +345,7 @@ fun RawTouchpadArea(
     ) {
         Text(
             text = "1-finger: Move / Tap Left • 2-finger: Scroll / Tap Right",
-            color = Color(0xFF64748B),
+            color = cs.onSurfaceVariant,
             style = MaterialTheme.typography.bodySmall,
         )
     }
@@ -375,6 +381,7 @@ private fun FullKeyboardDeck(
     onTapKey: (UInt) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val cs = MaterialTheme.colorScheme
     val rows = remember {
         listOf(
             listOf("Esc" to 0x1Bu, "Tab" to 0x09u, "F5" to 0x74u, "F11" to 0x7Au, "Del" to 0x2Eu, "Bksp" to 0x08u),
@@ -399,6 +406,7 @@ private fun FullKeyboardDeck(
                     val weight = if (label == "Space") 2.4f else 1f
                     OutlinedButton(
                         modifier = Modifier.weight(weight).height(40.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
                         contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp),
                         onClick = { onTapKey(vk) },
                     ) {
@@ -414,10 +422,12 @@ private fun FullKeyboardDeck(
 
 @Composable
 private fun ArrowPadRow(onTapKey: (UInt) -> Unit) {
+    val cs = MaterialTheme.colorScheme
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf("←" to 0x25u, "↑" to 0x26u, "↓" to 0x28u, "→" to 0x27u).forEach { (label, vk) ->
             OutlinedButton(
                 modifier = Modifier.weight(1f).height(38.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
                 contentPadding = PaddingValues(0.dp),
                 onClick = { onTapKey(vk) },
             ) { Text(label, fontSize = 14.sp) }
@@ -427,6 +437,7 @@ private fun ArrowPadRow(onTapKey: (UInt) -> Unit) {
 
 @Composable
 private fun MediaControlsRow(onTapKey: (UInt) -> Unit) {
+    val cs = MaterialTheme.colorScheme
     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         listOf(
             "Prev" to 0xB1u,
@@ -438,6 +449,7 @@ private fun MediaControlsRow(onTapKey: (UInt) -> Unit) {
         ).forEach { (label, vk) ->
             OutlinedButton(
                 modifier = Modifier.weight(1f).height(38.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
                 contentPadding = PaddingValues(0.dp),
                 onClick = { onTapKey(vk) },
             ) { Text(label, fontSize = 10.sp) }

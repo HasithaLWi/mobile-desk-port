@@ -1,9 +1,13 @@
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::Write,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -11,10 +15,11 @@ use bridge_mirror::{decode_video_payload_to_nv12, new_live_video_slot, KeymapPro
 use bridge_protocol::{
     format_pairing_uri,
     pb::{
-        control_command::Payload as CmdPayload, control_envelope::Body, ClipboardSync,
-        ControlCommand, FileTransferAck, FileTransferComplete, NotificationAction,
+        control_command::Payload as CmdPayload, control_envelope::Body, BiometricAuthRequest,
+        ClipboardSync, ControlCommand, FileTransferAck, FileTransferComplete, NotificationAction,
     },
-    AudioCodec, AudioFrameHeader, Channel, DeviceIdentity, Frame, InputPacket, AUDIO_HEADER_LEN,
+    random_nonce_32, Channel, DeviceIdentity, Frame, InputPacket, InputPacketKind,
+    AudioCodec, AudioFrameHeader, AUDIO_HEADER_LEN,
 };
 use bridge_transport::{
     accept_pairing, bind_control_listener, bind_udp_channel, decode_control, encode_control,
@@ -53,8 +58,8 @@ impl Default for DaemonConfig {
         Self {
             bind_ip: "127.0.0.1".into(),
             advertise_mdns: false,
-            host_device_id: "win-deskbridge-host".into(),
-            host_name: "Windows Desktop".into(),
+            host_device_id: "mobidock-win-host".into(),
+            host_name: "MobiDock PC".into(),
             control_port: DEFAULT_CONTROL_PORT,
             udp_port: DEFAULT_UDP_PORT,
             pairing_token: "842910".into(),
@@ -88,6 +93,7 @@ pub struct BridgeSnapshot {
     pub pairing_token: String,
     pub inject_input: bool,
     pub sync_clipboard: bool,
+    pub gyro_to_mouse: bool,
     pub mdns_active: bool,
     pub connected_device: Option<String>,
     pub connection_kind: Option<ConnectionKind>,
@@ -95,6 +101,8 @@ pub struct BridgeSnapshot {
     pub pings_answered: u64,
     pub udp_packets_received: u64,
     pub udp_packets_rejected: u64,
+    pub sensor_packets_received: u64,
+    pub last_sensor_sample: Option<[f32; 3]>,
     pub input_injection_errors: u64,
     pub video_frames_received: u64,
     pub decoded_video_frames: u64,
@@ -103,6 +111,7 @@ pub struct BridgeSnapshot {
     pub audio_samples_buffered: usize,
     pub clipboard_events_received: u64,
     pub last_clipboard_preview: Option<String>,
+    pub last_auth_status: Option<String>,
     pub files_verified: u64,
     pub file_bytes_received: u64,
     pub last_saved_file: Option<String>,
@@ -213,8 +222,11 @@ pub struct BridgeDaemon {
     snapshot: Arc<RwLock<BridgeSnapshot>>,
     keymap: Arc<RwLock<KeymapProfile>>,
     video_slot: LiveVideoSlot,
+    gyro_to_mouse: Arc<AtomicBool>,
     action_tx: mpsc::UnboundedSender<NotificationAction>,
     action_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<NotificationAction>>>,
+    auth_tx: mpsc::UnboundedSender<BiometricAuthRequest>,
+    auth_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<BiometricAuthRequest>>>,
 }
 
 impl BridgeDaemon {
@@ -225,6 +237,7 @@ impl BridgeDaemon {
     pub fn with_video_slot(config: DaemonConfig, video_slot: LiveVideoSlot) -> Self {
         let keymap = KeymapProfile::default();
         let (action_tx, action_rx) = mpsc::unbounded_channel();
+        let (auth_tx, auth_rx) = mpsc::unbounded_channel();
         let host_ips = list_local_ipv4s();
         let selected_ip = host_ips
             .first()
@@ -257,8 +270,11 @@ impl BridgeDaemon {
             snapshot: Arc::new(RwLock::new(snapshot)),
             keymap: Arc::new(RwLock::new(keymap)),
             video_slot,
+            gyro_to_mouse: Arc::new(AtomicBool::new(false)),
             action_tx,
             action_rx: tokio::sync::Mutex::new(Some(action_rx)),
+            auth_tx,
+            auth_rx: tokio::sync::Mutex::new(Some(auth_rx)),
         }
     }
 
@@ -274,10 +290,30 @@ impl BridgeDaemon {
         self.keymap.read().await.clone()
     }
 
+    pub async fn set_gyro_to_mouse(&self, enabled: bool) {
+        self.gyro_to_mouse.store(enabled, Ordering::SeqCst);
+        self.snapshot.write().await.gyro_to_mouse = enabled;
+    }
+
     pub fn send_notification_action(&self, action: NotificationAction) -> Result<(), String> {
         self.action_tx
             .send(action)
             .map_err(|_| "active session not listening for notification actions".into())
+    }
+
+    pub async fn request_biometric_approval(&self, action_label: String) -> Result<String, String> {
+        let challenge = random_nonce_32();
+        let request_id = format!("auth-{}", u32::from_le_bytes(challenge[0..4].try_into().unwrap()));
+        self.auth_tx
+            .send(BiometricAuthRequest {
+                request_id: request_id.clone(),
+                action_label,
+                challenge: challenge.to_vec(),
+            })
+            .map_err(|_| "no active paired phone session".to_string())?;
+        self.snapshot.write().await.last_auth_status =
+            Some("Waiting for phone fingerprint approval...".into());
+        Ok(request_id)
     }
 
     pub async fn serve_single_session(
@@ -364,6 +400,8 @@ impl BridgeDaemon {
         let mut last_written_clip: Option<String> = None;
         let mut clip_tick = tokio::time::interval(Duration::from_millis(400));
         let mut action_rx = self.action_rx.lock().await.take();
+        let mut auth_rx = self.auth_rx.lock().await.take();
+        let mut pending_challenges: HashMap<String, Vec<u8>> = HashMap::new();
 
         let mut tcp_buf = BytesMut::with_capacity(64 * 1024);
         let mut udp_buf = [0u8; 4096];
@@ -427,6 +465,24 @@ impl BridgeDaemon {
                                         );
                                         snap.notifications.truncate(MAX_NOTIFICATIONS);
                                     }
+                                }
+                                Some(Body::AuthResponse(resp)) => {
+                                    let status = if let Some(challenge) = pending_challenges.remove(&resp.request_id) {
+                                        if !resp.approved {
+                                            format!("Denied: {}", if resp.error_message.is_empty() { "cancelled on phone" } else { &resp.error_message })
+                                        } else if DeviceIdentity::verify_spki(
+                                            &session.peer_identity_spki,
+                                            &challenge,
+                                            &resp.signature,
+                                        ).is_ok() {
+                                            "Approved & verified by phone fingerprint".into()
+                                        } else {
+                                            "Rejected: invalid biometric signature".into()
+                                        }
+                                    } else {
+                                        "Ignored unknown approval response".into()
+                                    };
+                                    self.snapshot.write().await.last_auth_status = Some(status);
                                 }
                                 Some(Body::FileOffer(offer)) => {
                                     let transfer_id = offer.transfer_id.clone();
@@ -536,11 +592,27 @@ impl BridgeDaemon {
                                     if let Ok(pkt) = InputPacket::decode(&payload) {
                                         let inject_err = if header.channel == Channel::Input {
                                             injector.inject(&pkt).is_err()
+                                        } else if self.gyro_to_mouse.load(Ordering::SeqCst) {
+                                            let mouse_pkt = InputPacket {
+                                                kind: InputPacketKind::MouseMoveRelative,
+                                                pointer_id: 0,
+                                                buttons: 0,
+                                                x: pkt.y * 8.0,
+                                                y: pkt.x * 8.0,
+                                                aux_a: 0.0,
+                                                aux_b: 0.0,
+                                                code: 0,
+                                            };
+                                            injector.inject(&mouse_pkt).is_err()
                                         } else {
                                             false
                                         };
                                         let mut snap = self.snapshot.write().await;
                                         snap.udp_packets_received += 1;
+                                        if header.channel == Channel::Sensors {
+                                            snap.sensor_packets_received += 1;
+                                            snap.last_sensor_sample = Some([pkt.x, pkt.y, pkt.aux_a]);
+                                        }
                                         if inject_err {
                                             snap.input_injection_errors += 1;
                                         }
@@ -585,6 +657,16 @@ impl BridgeDaemon {
                     seq += 1;
                     write_frame(&mut stream, &encode_control(seq, Body::NotificationAction(action))?).await?;
                 }
+                Some(auth_req) = async {
+                    match auth_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    pending_challenges.insert(auth_req.request_id.clone(), auth_req.challenge.clone());
+                    seq += 1;
+                    write_frame(&mut stream, &encode_control(seq, Body::AuthRequest(auth_req))?).await?;
+                }
             }
         }
 
@@ -602,7 +684,7 @@ mod tests {
     async fn daemon_initializes_snapshot_and_keymap() {
         let daemon = BridgeDaemon::new(DaemonConfig::default());
         let snap = daemon.snapshot().await;
-        assert_eq!(snap.version, "0.1.4");
+        assert_eq!(snap.version, "0.1.5");
         assert_eq!(snap.control_port, DEFAULT_CONTROL_PORT);
         assert_eq!(snap.active_keymap, "Default Touch + Keyboard");
         assert!(snap.pairing_uri.starts_with("deskbridge://pair?"));
@@ -619,8 +701,8 @@ mod tests {
 
     #[test]
     fn disk_file_transfer_writes_and_verifies_sha256() {
-        let dir = std::env::temp_dir().join(format!("deskbridge-test-{}", std::process::id()));
-        let payload = b"phase-4-disk-transfer-check".to_vec();
+        let dir = std::env::temp_dir().join(format!("mobidock-test-{}", std::process::id()));
+        let payload = b"v0.1.5-disk-transfer-check".to_vec();
         let digest = sha256_digest(&payload).to_vec();
 
         let mut transfer = ActiveFileTransfer::new(

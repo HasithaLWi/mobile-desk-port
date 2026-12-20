@@ -1,7 +1,10 @@
 [package]
 name = "deskbridge-tauri"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
+authors = ["HasithaLWi (Hasitha Wijesinghe) <Zentinova>"]
+description = "MobiDock MobileDesk Bridge — Local-first Android and Windows device bridge"
+repository = "https://github.com/HasithaLWi/mobile-desk-port"
 
 [lib]
 name = "deskbridge_tauri_lib"

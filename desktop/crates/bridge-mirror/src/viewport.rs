@@ -14,10 +14,10 @@ pub struct ViewportConfig {
 impl Default for ViewportConfig {
     fn default() -> Self {
         Self {
-            title: "DeskBridge Native Viewport (wgpu) v0.1.4".into(),
+            title: "MobiDock Live Screen".into(),
             width: 540,
-            height: 1170,
-            max_fps: 120,
+            height: 960,
+            max_fps: 60,
             virtual_display: false,
         }
     }

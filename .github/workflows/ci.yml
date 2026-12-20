@@ -48,14 +48,14 @@ jobs:
       - name: Ensure gradlew is executable
         run: chmod +x android/gradlew
 
-      - name: Test :core-protocol and assemble :app debug APK
-        run: ./android/gradlew -p android :core-protocol:test :app:assembleDebug --no-daemon --stacktrace
+      - name: Test :core-protocol and assemble :app debug APKs
+        run: ./android/gradlew -p android :core-protocol:test :app:assembleStandardDebug :app:assembleFullDebug --no-daemon --stacktrace
 
-      - name: Upload Android debug APK
+      - name: Upload Android debug APKs
         uses: actions/upload-artifact@v6
         with:
-          name: android-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: android-debug-apks
+          path: android/app/build/outputs/apk/*/debug/*.apk
           if-no-files-found: error
 
       - name: Upload Kotlin test reports

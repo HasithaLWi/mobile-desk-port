@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Included only in 'full' edition (triggers Play Protect Enhanced Fraud Protection on file-manager sideloads) -->
+        <service
+            android:name="dev.deskbridge.app.service.BridgeNotificationListener"
+            android:exported="false"
+            android:label="MobiDock Notifications"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

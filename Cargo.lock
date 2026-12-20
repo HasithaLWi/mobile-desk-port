@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-daemon"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bridge-mirror",
  "bridge-protocol",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-mirror"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bridge-protocol",
  "pollster",
@@ -258,7 +258,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-protocol"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-transport"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bridge-protocol",
  "bytes",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-win-native"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "bridge-protocol",
  "thiserror 2.0.21",

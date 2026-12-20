@@ -1,5 +1,6 @@
 package dev.deskbridge.protocol
 
+import dev.deskbridge.protocol.proto.BiometricAuthResponse
 import dev.deskbridge.protocol.proto.Capabilities
 import dev.deskbridge.protocol.proto.ClipboardSync
 import dev.deskbridge.protocol.proto.ControlCommand
@@ -165,6 +166,28 @@ class BridgeClient(
             ),
         )
     }
+
+    fun signWithIdentity(message: ByteArray): ByteArray = identity.sign(message)
+
+    fun sendBiometricAuthResponse(
+        requestId: String,
+        approved: Boolean,
+        signature: ByteArray = ByteArray(0),
+        errorMessage: String = "",
+    ) {
+        sendControl(
+            ControlEnvelope(
+                auth_response = BiometricAuthResponse(
+                    request_id = requestId,
+                    approved = approved,
+                    signature = signature.toByteString(),
+                    error_message = errorMessage,
+                ),
+            ),
+        )
+    }
+
+    fun readControlEnvelope(): ControlEnvelope = readControl()
 
     fun sendNotificationEvent(
         notificationId: String,

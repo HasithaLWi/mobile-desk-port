@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import mobidockIcon from "./assets/mobidock-icon.png";
+import mobidockWordmark from "./assets/mobidock-wordmark.png";
 
 interface NotificationEntry {
   notification_id: string;
@@ -28,6 +30,7 @@ interface BridgeSnapshot {
   pairing_token: string;
   inject_input: boolean;
   sync_clipboard: boolean;
+  gyro_to_mouse: boolean;
   mdns_active: boolean;
   connected_device: string | null;
   connection_kind: string | null;
@@ -35,6 +38,8 @@ interface BridgeSnapshot {
   pings_answered: number;
   udp_packets_received: number;
   udp_packets_rejected: number;
+  sensor_packets_received: number;
+  last_sensor_sample: [number, number, number] | null;
   input_injection_errors: number;
   video_frames_received: number;
   decoded_video_frames: number;
@@ -43,6 +48,7 @@ interface BridgeSnapshot {
   audio_samples_buffered: number;
   clipboard_events_received: number;
   last_clipboard_preview: string | null;
+  last_auth_status: string | null;
   files_verified: number;
   file_bytes_received: number;
   last_saved_file: string | null;
@@ -52,16 +58,18 @@ interface BridgeSnapshot {
 }
 
 const FALLBACK_SNAPSHOT: BridgeSnapshot = {
-  version: "0.1.4",
+  version: "0.1.5",
   listening: false,
   host_ips: ["192.168.1.100"],
   selected_ip: "192.168.1.100",
-  pairing_uri: "deskbridge://pair?ip=192.168.1.100&tcp=47200&udp=47201&token=842910&host=Windows%20Desktop",
+  pairing_uri:
+    "deskbridge://pair?ip=192.168.1.100&tcp=47200&udp=47201&token=842910&host=MobiDock%20PC",
   control_port: 47200,
   udp_port: 47201,
   pairing_token: "842910",
   inject_input: false,
   sync_clipboard: false,
+  gyro_to_mouse: false,
   mdns_active: false,
   connected_device: null,
   connection_kind: null,
@@ -69,6 +77,8 @@ const FALLBACK_SNAPSHOT: BridgeSnapshot = {
   pings_answered: 0,
   udp_packets_received: 0,
   udp_packets_rejected: 0,
+  sensor_packets_received: 0,
+  last_sensor_sample: null,
   input_injection_errors: 0,
   video_frames_received: 0,
   decoded_video_frames: 0,
@@ -77,6 +87,7 @@ const FALLBACK_SNAPSHOT: BridgeSnapshot = {
   audio_samples_buffered: 0,
   clipboard_events_received: 0,
   last_clipboard_preview: null,
+  last_auth_status: null,
   files_verified: 0,
   file_bytes_received: 0,
   last_saved_file: null,
@@ -90,6 +101,10 @@ function isTauriRuntime(): boolean {
 }
 
 export default function App() {
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    const saved = window.localStorage.getItem("mobidock-theme");
+    return saved === "dark" ? "dark" : "light";
+  });
   const [snapshot, setSnapshot] = useState<BridgeSnapshot>(FALLBACK_SNAPSHOT);
   const [selectedIp, setSelectedIp] = useState<string>("");
   const [qrSvg, setQrSvg] = useState<string>("");
@@ -97,12 +112,18 @@ export default function App() {
   const [injectInput, setInjectInput] = useState(true);
   const [syncClipboard, setSyncClipboard] = useState(true);
   const [virtualDisplay, setVirtualDisplay] = useState(false);
+  const [showAdvancedAdb, setShowAdvancedAdb] = useState(false);
   const [adbDevices, setAdbDevices] = useState<AdbDevice[]>([]);
-  const [adbHostPort, setAdbHostPort] = useState("192.168.1.42:37099");
+  const [adbHostPort, setAdbHostPort] = useState("");
   const [adbPairCode, setAdbPairCode] = useState("");
   const [statusMessage, setStatusMessage] = useState<string>(
-    "Ready. Scan QR code or pick this PC via mDNS auto-discovery on Android.",
+    "Ready. Click Start Listening, then scan the QR code from MobiDock on your phone.",
   );
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    window.localStorage.setItem("mobidock-theme", theme);
+  }, [theme]);
 
   async function refreshSnapshot() {
     if (!isTauriRuntime()) return;
@@ -141,7 +162,7 @@ export default function App() {
 
   async function handleStartListener() {
     if (!isTauriRuntime()) {
-      setStatusMessage("Browser preview mode — run inside Tauri to start bridge-daemon listener.");
+      setStatusMessage("Browser preview mode — open the desktop app to start pairing.");
       return;
     }
     try {
@@ -161,7 +182,7 @@ export default function App() {
   async function handleCopyUri() {
     try {
       await navigator.clipboard.writeText(qrUri);
-      setStatusMessage("Pairing URI copied to clipboard.");
+      setStatusMessage("Pairing link copied to clipboard.");
     } catch {
       setStatusMessage(qrUri);
     }
@@ -169,15 +190,15 @@ export default function App() {
 
   async function handleLaunchViewport() {
     if (!isTauriRuntime()) {
-      setStatusMessage("Browser preview mode — run inside Tauri to launch native wgpu viewport.");
+      setStatusMessage("Browser preview mode — open the desktop app to open Live Screen.");
       return;
     }
     try {
       const msg = await invoke<string>("launch_native_viewport", {
         virtualDisplay,
-        width: virtualDisplay ? 1280 : 640,
-        height: virtualDisplay ? 720 : 480,
-        maxFps: 120,
+        width: virtualDisplay ? 1280 : 540,
+        height: virtualDisplay ? 720 : 960,
+        maxFps: 60,
       });
       setStatusMessage(msg);
     } catch (err) {
@@ -185,15 +206,36 @@ export default function App() {
     }
   }
 
-  async function handleRefreshAdb() {
-    if (!isTauriRuntime()) {
-      setStatusMessage("Browser preview mode — run inside Tauri to query ADB devices.");
-      return;
+  async function handleToggleGyroMouse(enabled: boolean) {
+    if (!isTauriRuntime()) return;
+    try {
+      const msg = await invoke<string>("set_gyro_to_mouse", { enabled });
+      setStatusMessage(msg);
+      await refreshSnapshot();
+    } catch (err) {
+      setStatusMessage(String(err));
     }
+  }
+
+  async function handleRequestApproval() {
+    if (!isTauriRuntime()) return;
+    try {
+      const msg = await invoke<string>("request_biometric_approval", {
+        actionLabel: "Authorize sensitive action on MobiDock PC",
+      });
+      setStatusMessage(msg);
+      await refreshSnapshot();
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleRefreshAdb() {
+    if (!isTauriRuntime()) return;
     try {
       const devices = await invoke<AdbDevice[]>("list_adb_devices");
       setAdbDevices(devices);
-      setStatusMessage(`Found ${devices.length} ADB device(s).`);
+      setStatusMessage(`Found ${devices.length} connected debugging device(s).`);
     } catch (err) {
       setStatusMessage(String(err));
     }
@@ -206,7 +248,7 @@ export default function App() {
         hostPort: adbHostPort,
         code: adbPairCode,
       });
-      setStatusMessage(out.trim() || "ADB wireless pairing succeeded.");
+      setStatusMessage(out.trim() || "Wireless debugging paired.");
     } catch (err) {
       setStatusMessage(String(err));
     }
@@ -216,7 +258,7 @@ export default function App() {
     if (!isTauriRuntime()) return;
     try {
       const out = await invoke<string>("connect_adb_wireless", { hostPort: adbHostPort });
-      setStatusMessage(out.trim() || "ADB wireless connect requested.");
+      setStatusMessage(out.trim() || "Wireless debugging connect requested.");
       await handleRefreshAdb();
     } catch (err) {
       setStatusMessage(String(err));
@@ -238,42 +280,54 @@ export default function App() {
   }
 
   const qrDataUrl = qrSvg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}` : "";
+  const sensorText = snapshot.last_sensor_sample
+    ? snapshot.last_sensor_sample.map((v) => v.toFixed(2)).join(", ")
+    : "No motion data yet";
 
   return (
     <main className="layout">
       <header className="topbar">
-        <div className="brand">
-          <h1>
-            DeskBridge Control Hub
-            <span className="version-pill">v{snapshot.version || "0.1.4"}</span>
-          </h1>
-          <p>Local-first Android ↔ Windows Bidirectional Device Bridge</p>
+        <div className="brand-group">
+          <img src={mobidockIcon} alt="MobiDock icon" className="brand-logo" />
+          <div className="brand">
+            <h1>
+              MobiDock MobileDesk Bridge
+              <span className="version-pill">v{snapshot.version || "0.1.5"}</span>
+            </h1>
+            <p>Private local bridge between your Android phone and Windows PC</p>
+          </div>
         </div>
-        <span className={`badge ${snapshot.connected_device ? "badge-ok" : ""}`}>
-          {snapshot.connected_device
-            ? `Connected: ${snapshot.connected_device}`
-            : snapshot.listening
-              ? snapshot.mdns_active
-                ? "Listening + mDNS"
-                : "Listening"
-              : "Idle"}
-        </span>
+        <div className="header-actions">
+          <span className={`badge ${snapshot.connected_device ? "badge-ok" : ""}`}>
+            {snapshot.connected_device
+              ? `Connected: ${snapshot.connected_device}`
+              : snapshot.listening
+                ? "Ready to Pair"
+                : "Offline"}
+          </span>
+          <button
+            className="btn btn-secondary btn-small"
+            onClick={() => setTheme((prev) => (prev === "light" ? "dark" : "light"))}
+          >
+            {theme === "light" ? "Dark Mode" : "Light Mode"}
+          </button>
+        </div>
       </header>
 
       <section className="grid">
         <article className="card">
-          <h2>Easy Pair (QR + Auto-Discovery)</h2>
+          <h2>Quick Pair</h2>
           <div className="qr-wrap">
             <div className="qr-box">
               {qrDataUrl ? (
-                <img src={qrDataUrl} alt="DeskBridge pairing QR code" />
+                <img src={qrDataUrl} alt="MobiDock pairing QR code" />
               ) : (
-                <span className="meta">Run Tauri to render live QR</span>
+                <span className="meta">QR ready inside desktop app</span>
               )}
             </div>
             <div className="qr-info">
               <label className="meta" htmlFor="ip-select">
-                LAN IP Address
+                PC Network Address
               </label>
               <select
                 id="ip-select"
@@ -290,16 +344,16 @@ export default function App() {
                 )}
               </select>
               <div className="kv">
-                <span>Token / SAS</span>
-                <strong>
-                  {snapshot.pairing_token} / {snapshot.sas_code ?? "Pending"}
-                </strong>
+                <span>Pair PIN</span>
+                <strong>{snapshot.pairing_token}</strong>
               </div>
-              <div className="row">
-                <button className="btn btn-secondary btn-small" onClick={() => void handleCopyUri()}>
-                  Copy URI
-                </button>
+              <div className="kv">
+                <span>Verify Code</span>
+                <strong>{snapshot.sas_code ?? "Waiting"}</strong>
               </div>
+              <button className="btn btn-secondary btn-small" onClick={() => void handleCopyUri()}>
+                Copy Pairing Link
+              </button>
             </div>
           </div>
           <label className="toggle">
@@ -308,7 +362,7 @@ export default function App() {
               checked={injectInput}
               onChange={(e) => setInjectInput(e.target.checked)}
             />
-            Win32 Touchpad & Keyboard Injection
+            Allow Phone Touchpad &amp; Keyboard Control
           </label>
           <label className="toggle">
             <input
@@ -316,115 +370,140 @@ export default function App() {
               checked={syncClipboard}
               onChange={(e) => setSyncClipboard(e.target.checked)}
             />
-            Bidirectional Clipboard Sync
+            Sync Clipboard Both Ways
           </label>
-          <div className="row">
-            <button className="btn" onClick={handleStartListener}>
-              {snapshot.listening ? "Listener Active" : "Start Listener & mDNS"}
-            </button>
-          </div>
+          <button className="btn btn-green" onClick={handleStartListener}>
+            {snapshot.listening ? "Listening on Local Wi-Fi" : "Start Listening"}
+          </button>
         </article>
 
         <article className="card">
-          <h2>Productivity & A/V Core (Phase 4)</h2>
+          <h2>Live Activity &amp; Security</h2>
           <div className="kv">
-            <span>UDP Valid / Replay Rejected</span>
+            <span>Touchpad Packets</span>
             <strong>
-              {snapshot.udp_packets_received} / {snapshot.udp_packets_rejected}
+              {snapshot.udp_packets_received} received
+              {snapshot.udp_packets_rejected > 0 ? ` (${snapshot.udp_packets_rejected} blocked)` : ""}
             </strong>
           </div>
           <div className="kv">
-            <span>Input Errors (UIPI)</span>
-            <strong>{snapshot.input_injection_errors}</strong>
-          </div>
-          <div className="kv">
-            <span>Clipboard / Files Verified</span>
+            <span>Files Received</span>
             <strong>
-              {snapshot.clipboard_events_received} / {snapshot.files_verified}
+              {snapshot.files_verified} ({snapshot.file_bytes_received.toLocaleString()} B)
             </strong>
           </div>
           <div className="kv">
-            <span>Video Rx / Decoded</span>
+            <span>Video Frames</span>
             <strong>
-              {snapshot.video_frames_received} / {snapshot.decoded_video_frames}
+              {snapshot.decoded_video_frames} / {snapshot.video_frames_received}
               {snapshot.last_video_resolution ? ` (${snapshot.last_video_resolution})` : ""}
             </strong>
           </div>
           <div className="kv">
-            <span>Audio Frames / Buffered</span>
-            <strong>
-              {snapshot.audio_frames_received} / {snapshot.audio_samples_buffered} smp
-            </strong>
+            <span>Microphone Audio</span>
+            <strong>{snapshot.audio_frames_received} chunks</strong>
+          </div>
+          <div className="kv">
+            <span>Motion Sensors</span>
+            <strong>{snapshot.sensor_packets_received} samples</strong>
           </div>
           <p className="meta">
-            Last Input: {snapshot.last_input_summary ?? "None"}
+            Motion: {sensorText}
             <br />
             Last Clipboard: {snapshot.last_clipboard_preview ?? "None"}
             <br />
-            Last Saved File: {snapshot.last_saved_file ?? "None"}
+            Last File: {snapshot.last_saved_file ?? "None"}
+            <br />
+            Fingerprint Approval: {snapshot.last_auth_status ?? "Not requested"}
           </p>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={snapshot.gyro_to_mouse}
+              onChange={(e) => void handleToggleGyroMouse(e.target.checked)}
+            />
+            Use Phone Motion to Move Mouse
+          </label>
+          <button className="btn btn-secondary" onClick={() => void handleRequestApproval()}>
+            Request Phone Fingerprint Approval
+          </button>
         </article>
 
         <article className="card">
-          <h2>Live Viewport, Webcam & ADB Mirror</h2>
-          <div className="note-box">
-            <strong>Live Camera vs Full Phone Screen:</strong> Start Webcam on Android to stream
-            live frames directly into the native wgpu viewport. Full Android screen mirroring (apps
-            &amp; games) requires Plane 2 ADB + <code>scrcpy-server.jar</code>.
-          </div>
-          <div className="kv">
-            <span>Virtual Cam / Mic ABI</span>
-            <strong>DBV1 SharedMem / AudioJitter</strong>
-          </div>
-          <div className="kv">
-            <span>ADB Devices Detected</span>
-            <strong>{adbDevices.length}</strong>
-          </div>
-          <input
-            className="input"
-            value={adbHostPort}
-            onChange={(e) => setAdbHostPort(e.target.value)}
-            placeholder="Wireless ADB ip:port"
-          />
-          <input
-            className="input"
-            value={adbPairCode}
-            onChange={(e) => setAdbPairCode(e.target.value)}
-            placeholder="6-digit Wireless Pairing Code"
-          />
-          <div className="row">
-            <button className="btn btn-secondary btn-small" onClick={handleRefreshAdb}>
-              Scan ADB
-            </button>
-            <button className="btn btn-secondary btn-small" onClick={handlePairAdb}>
-              Pair Wi-Fi
-            </button>
-            <button className="btn btn-secondary btn-small" onClick={handleConnectAdb}>
-              Connect
-            </button>
-          </div>
+          <h2>Screen Mirroring &amp; Camera</h2>
+          <p className="meta">
+            Open the <strong>Live Screen</strong> window below, then tap{" "}
+            <strong>Share Screen</strong> or <strong>Start Webcam</strong> on MobiDock Android. No
+            cable or 6-digit code is needed.
+          </p>
           <label className="toggle">
             <input
               type="checkbox"
               checked={virtualDisplay}
               onChange={(e) => setVirtualDisplay(e.target.checked)}
             />
-            Launch Viewport as Virtual Display (1280×720)
+            Open as Wide Extended Display (1280×720)
           </label>
-          <div className="row">
-            <button className="btn" onClick={handleLaunchViewport}>
-              Launch Native wgpu Viewport
+          <button className="btn" onClick={handleLaunchViewport}>
+            Open Live Screen Window
+          </button>
+
+          <div className="details-box">
+            <button
+              className="btn btn-secondary btn-small"
+              onClick={() => setShowAdvancedAdb((prev) => !prev)}
+            >
+              {showAdvancedAdb
+                ? "Hide Advanced: USB / Wireless Debugging"
+                : "Advanced: USB / Wireless Debugging (Optional)"}
             </button>
+            {showAdvancedAdb && (
+              <>
+                <div className="note-box">
+                  <strong>What is the 6-digit code?</strong> Only needed if you want pro USB/Wi-Fi
+                  debugging features (no screen-share popup, game controllers). On your phone go to{" "}
+                  <em>Settings → Developer Options → Wireless Debugging → Pair device with pairing
+                  code</em>. You do <strong>not</strong> need this for normal QR pairing.
+                </div>
+                <div className="kv">
+                  <span>Detected Devices</span>
+                  <strong>{adbDevices.length}</strong>
+                </div>
+                <input
+                  className="input"
+                  value={adbHostPort}
+                  onChange={(e) => setAdbHostPort(e.target.value)}
+                  placeholder="Wireless Debugging IP:Port"
+                />
+                <input
+                  className="input"
+                  value={adbPairCode}
+                  onChange={(e) => setAdbPairCode(e.target.value)}
+                  placeholder="6-digit code from Developer Options"
+                />
+                <div className="row">
+                  <button className="btn btn-secondary btn-small" onClick={handleRefreshAdb}>
+                    Scan
+                  </button>
+                  <button className="btn btn-secondary btn-small" onClick={handlePairAdb}>
+                    Pair
+                  </button>
+                  <button className="btn btn-secondary btn-small" onClick={handleConnectAdb}>
+                    Connect
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </article>
       </section>
 
       <section className="card">
-        <h2>Android Notifications ({snapshot.notifications.length})</h2>
+        <h2>Phone Notifications ({snapshot.notifications.length})</h2>
         {snapshot.notifications.length === 0 ? (
           <p className="meta">
-            No mirrored notifications yet. Enable Notification Access in the DeskBridge Android app
-            (note: install via <code>adb install</code> if Play Protect blocks sideloading).
+            No notifications mirrored yet. Use the Full Android edition and enable Notification
+            Access on your phone.
           </p>
         ) : (
           <div className="notif-list">
@@ -449,10 +528,35 @@ export default function App() {
         )}
       </section>
 
+      <section className="card">
+        <h2>About &amp; Developer Credits</h2>
+        <div className="credits-row">
+          <img src={mobidockWordmark} alt="MobiDock logo" className="credits-wordmark" />
+          <div className="meta">
+            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.1.5"}</strong>
+            <br />
+            Developer: <strong>HasithaLWi (Hasitha Wijesinghe)</strong> · Team:{" "}
+            <strong>Zentinova</strong>
+            <br />
+            Repository:{" "}
+            <a
+              className="credits-link"
+              href="https://github.com/HasithaLWi/mobile-desk-port"
+              target="_blank"
+              rel="noreferrer"
+            >
+              github.com/HasithaLWi/mobile-desk-port
+            </a>
+            <br />
+            100% local Wi-Fi / USB encryption — zero cloud servers, zero telemetry. MIT License.
+          </div>
+        </div>
+      </section>
+
       <footer className="topbar">
         <span className="meta">{statusMessage}</span>
-        <button className="btn btn-secondary" onClick={() => void refreshSnapshot()}>
-          Refresh Status
+        <button className="btn btn-secondary btn-small" onClick={() => void refreshSnapshot()}>
+          Refresh
         </button>
       </footer>
     </main>

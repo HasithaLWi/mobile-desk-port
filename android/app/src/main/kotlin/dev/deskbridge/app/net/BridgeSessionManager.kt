@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import dev.deskbridge.app.media.CameraStreamer
 import dev.deskbridge.app.media.MicStreamer
+import dev.deskbridge.app.media.SensorStreamer
 import dev.deskbridge.protocol.BridgeClient
 import dev.deskbridge.protocol.Channel
 import dev.deskbridge.protocol.InputPacket
@@ -20,19 +21,30 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+data class PendingBiometricRequest(
+    val requestId: String,
+    val actionLabel: String,
+    val challenge: ByteArray,
+)
+
 data class SessionUiState(
     val connected: Boolean = false,
     val connecting: Boolean = false,
     val hostName: String? = null,
     val sasCode: String? = null,
+    val screenShareActive: Boolean = false,
+    val screenFramesSent: Int = 0,
     val webcamActive: Boolean = false,
+    val webcamFramesSent: Int = 0,
     val cameraFront: Boolean = false,
     val micActive: Boolean = false,
-    val status: String = "Disconnected — scan PC QR code or tap a discovered host.",
+    val sensorsActive: Boolean = false,
+    val pendingAuth: PendingBiometricRequest? = null,
+    val status: String = "Disconnected — scan PC QR code or tap a discovered PC.",
 )
 
 /**
- * Shared session coordinator keeping [BridgeClient] IO, Camera2, and AudioRecord off the main thread.
+ * Shared session coordinator keeping networking, Camera2, AudioRecord, and sensors off the main thread.
  */
 object BridgeSessionManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -43,8 +55,10 @@ object BridgeSessionManager {
     private var client: BridgeClient? = null
     private var cameraStreamer: CameraStreamer? = null
     private var micStreamer: MicStreamer? = null
+    private var sensorStreamer: SensorStreamer? = null
 
     private val inputSeq = AtomicInteger(1)
+    private val sensorSeq = AtomicInteger(1)
     private val videoSeq = AtomicInteger(1)
     private val audioSeq = AtomicInteger(1)
     private val clipboardSeq = AtomicLong(1L)
@@ -77,7 +91,7 @@ object BridgeSessionManager {
                     hostName = paired.hostDeviceName,
                     sasCode = paired.sasCode,
                     cameraFront = _state.value.cameraFront,
-                    status = "Paired with ${paired.hostDeviceName} (SAS ${paired.sasCode})",
+                    status = "Paired with ${paired.hostDeviceName} (Verify ${paired.sasCode})",
                 )
             }.onFailure { err ->
                 disconnectInternal()
@@ -99,29 +113,56 @@ object BridgeSessionManager {
     private fun disconnectInternal() {
         stopWebcam()
         stopMic()
+        stopSensors()
         client?.close()
         client = null
     }
 
+    fun reportScreenShareState(active: Boolean, message: String) {
+        _state.value = _state.value.copy(
+            screenShareActive = active,
+            screenFramesSent = if (active) _state.value.screenFramesSent else 0,
+            status = message,
+        )
+    }
+
+    fun reportScreenShareFrames(count: Int, width: Int, height: Int) {
+        _state.value = _state.value.copy(
+            screenShareActive = true,
+            screenFramesSent = count,
+            status = "Sharing screen (${width}x${height} · $count frames)",
+        )
+    }
+
     fun startWebcam(context: Context, frontCamera: Boolean = _state.value.cameraFront) {
         if (!_state.value.connected) {
-            _state.value = _state.value.copy(status = "Connect to PC before starting Webcam.")
+            _state.value = _state.value.copy(status = "Connect to your PC before starting Webcam.")
             return
         }
         stopWebcam()
         val streamer = CameraStreamer(
             context = context.applicationContext,
-            onEncodedFrame = { payload -> sendVideoFrame(payload) },
+            onEncodedFrame = { payload, count, w, h ->
+                sendVideoFrame(payload)
+                if (count == 1 || count % 15 == 0) {
+                    _state.value = _state.value.copy(
+                        webcamActive = true,
+                        webcamFramesSent = count,
+                        status = "Webcam active (${w}x${h} · $count frames)",
+                    )
+                }
+            },
             onError = { err ->
                 _state.value = _state.value.copy(webcamActive = false, status = err)
             },
         )
         cameraStreamer = streamer
-        streamer.start(width = 640, height = 480, targetFps = 15, frontCamera = frontCamera)
+        streamer.start(preferredW = 640, preferredH = 480, targetFps = 15, frontCamera = frontCamera)
         _state.value = _state.value.copy(
             webcamActive = true,
+            webcamFramesSent = 0,
             cameraFront = frontCamera,
-            status = "Webcam streaming (${if (frontCamera) "Front" else "Rear"} 640x480)",
+            status = "Starting ${if (frontCamera) "front" else "rear"} camera...",
         )
     }
 
@@ -129,13 +170,13 @@ object BridgeSessionManager {
         cameraStreamer?.stop()
         cameraStreamer = null
         if (_state.value.webcamActive) {
-            _state.value = _state.value.copy(webcamActive = false, status = "Webcam stopped")
+            _state.value = _state.value.copy(webcamActive = false, webcamFramesSent = 0, status = "Webcam stopped")
         }
     }
 
     fun startMic() {
         if (!_state.value.connected) {
-            _state.value = _state.value.copy(status = "Connect to PC before starting Mic.")
+            _state.value = _state.value.copy(status = "Connect to your PC before starting Mic.")
             return
         }
         stopMic()
@@ -147,7 +188,7 @@ object BridgeSessionManager {
         )
         micStreamer = streamer
         streamer.start(sampleRateHz = 48_000, frameMs = 20)
-        _state.value = _state.value.copy(micActive = true, status = "Microphone streaming (48 kHz PCM16)")
+        _state.value = _state.value.copy(micActive = true, status = "Microphone streaming")
     }
 
     fun stopMic() {
@@ -158,7 +199,65 @@ object BridgeSessionManager {
         }
     }
 
-    private fun sendVideoFrame(payload: ByteArray) {
+    fun startSensors(context: Context) {
+        if (!_state.value.connected) {
+            _state.value = _state.value.copy(status = "Connect to your PC before enabling Motion Sensors.")
+            return
+        }
+        stopSensors()
+        val streamer = SensorStreamer(context.applicationContext) { pkt ->
+            sendSensorSample(pkt)
+        }
+        if (streamer.start()) {
+            sensorStreamer = streamer
+            _state.value = _state.value.copy(sensorsActive = true, status = "Motion sensors streaming")
+        } else {
+            _state.value = _state.value.copy(sensorsActive = false, status = "No motion sensor found on phone.")
+        }
+    }
+
+    fun stopSensors() {
+        sensorStreamer?.stop()
+        sensorStreamer = null
+        if (_state.value.sensorsActive) {
+            _state.value = _state.value.copy(sensorsActive = false, status = "Motion sensors stopped")
+        }
+    }
+
+    fun queueLocalBiometricTest(actionLabel: String = "Local biometric verification check") {
+        _state.value = _state.value.copy(
+            pendingAuth = PendingBiometricRequest(
+                requestId = "local-${System.currentTimeMillis()}",
+                actionLabel = actionLabel,
+                challenge = actionLabel.toByteArray(Charsets.UTF_8),
+            ),
+        )
+    }
+
+    fun respondBiometric(approved: Boolean, errorMessage: String = "") {
+        val pending = _state.value.pendingAuth ?: return
+        _state.value = _state.value.copy(pendingAuth = null)
+        val active = client
+        if (active == null) {
+            _state.value = _state.value.copy(
+                status = if (approved) "Fingerprint verified locally." else "Fingerprint denied: $errorMessage",
+            )
+            return
+        }
+        scope.launch {
+            runCatching {
+                val sig = if (approved) active.signWithIdentity(pending.challenge) else ByteArray(0)
+                active.sendBiometricAuthResponse(pending.requestId, approved, sig, errorMessage)
+                _state.value = _state.value.copy(
+                    status = if (approved) "Approved PC action with fingerprint." else "Denied PC action.",
+                )
+            }.onFailure { err ->
+                _state.value = _state.value.copy(status = "Approval send error: ${err.message}")
+            }
+        }
+    }
+
+    fun sendVideoFrame(payload: ByteArray) {
         val active = client ?: return
         val seq = videoSeq.getAndIncrement().toUInt()
         scope.launch {
@@ -171,6 +270,14 @@ object BridgeSessionManager {
         val seq = audioSeq.getAndIncrement().toUInt()
         scope.launch {
             runCatching { active.sendRawTcpFrame(Channel.AUDIO, 2, seq, payload) }
+        }
+    }
+
+    private fun sendSensorSample(packet: InputPacket) {
+        val active = client ?: return
+        val seq = sensorSeq.getAndIncrement().toUInt()
+        scope.launch {
+            runCatching { active.sendInputUdp(Channel.SENSORS, seq, packet) }
         }
     }
 
@@ -229,7 +336,7 @@ object BridgeSessionManager {
 
     fun sendFile(context: Context, uri: Uri) {
         val active = client ?: run {
-            _state.value = _state.value.copy(status = "Connect to PC before sending files.")
+            _state.value = _state.value.copy(status = "Connect to your PC before sending files.")
             return
         }
         scope.launch {
@@ -246,7 +353,7 @@ object BridgeSessionManager {
                     mimeType = mime,
                 )
                 _state.value = _state.value.copy(
-                    status = "Sent $fileName (${result.bytes_received} bytes, verified=${result.verified})",
+                    status = "Sent $fileName (${result.bytes_received} bytes)",
                 )
             }.onFailure { err ->
                 _state.value = _state.value.copy(status = "File send failed: ${err.message}")

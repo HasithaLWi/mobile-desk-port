@@ -9,11 +9,12 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
-    <!-- Android 14+ explicit Foreground Service permissions (no MediaProjection or AccessibilityService required) -->
+    <!-- Android 14+ explicit Foreground Service permissions -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
 
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -22,9 +23,9 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="DeskBridge"
+        android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
         <activity
             android:name=".MainActivity"
@@ -37,22 +38,17 @@
             </intent-filter>
         </activity>
 
-        <!-- Started strictly from visible foreground user action per Android 14-16 FGS rules -->
+        <!-- Active peripheral session service (started from visible user action) -->
         <service
             android:name=".service.PeripheralBridgeService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|camera|microphone" />
 
-        <!-- Optional notification mirroring listener enabled explicitly by user in system settings -->
+        <!-- Dedicated screen-capture service started only after MediaProjection user consent -->
         <service
-            android:name=".service.BridgeNotificationListener"
+            android:name=".service.ScreenShareService"
             android:exported="false"
-            android:label="DeskBridge Notifications"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
-            <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
-            </intent-filter>
-        </service>
+            android:foregroundServiceType="mediaProjection" />
     </application>
 
 </manifest>
