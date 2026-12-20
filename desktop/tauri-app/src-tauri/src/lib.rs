@@ -605,7 +605,7 @@ pub fn run() {
                         if let Ok(mut guard) = state.prefs.lock() {
                             guard.start_with_windows = effective;
                             save_prefs(&guard);
-                        }
+                        };
                     }
                     "quit" => {
                         let state = app.state::<AppState>();
