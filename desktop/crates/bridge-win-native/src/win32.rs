@@ -24,9 +24,10 @@ use windows_sys::Win32::{
         Input::{
             KeyboardAndMouse::{
                 SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-                KEYEVENTF_KEYUP, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-                MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-                MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+                KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+                MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+                MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
+                MOUSEINPUT,
             },
             Pointer::{
                 InjectSyntheticPointerInput, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -109,6 +110,40 @@ impl Win32InputInjector {
             return Err(NativeError::InputFailed(
                 "SendInput (keyboard) returned 0 (possibly blocked by UIPI)".into(),
             ));
+        }
+        Ok(())
+    }
+
+    fn send_unicode_char(&self, code_point: u32, pressed: bool) -> Result<(), NativeError> {
+        let Some(ch) = char::from_u32(code_point) else {
+            return Err(NativeError::InputFailed("invalid Unicode scalar".into()));
+        };
+        let mut units = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut units);
+        let base_flags = if pressed {
+            KEYEVENTF_UNICODE
+        } else {
+            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+        };
+        for &unit in encoded.iter() {
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: base_flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
+            if sent == 0 {
+                return Err(NativeError::InputFailed(
+                    "SendInput (unicode) returned 0 (possibly blocked by UIPI)".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -209,6 +244,10 @@ impl InputInjector for Win32InputInjector {
             InputPacketKind::KeyAction => {
                 let pressed = packet.buttons != 0;
                 self.send_key(packet.code as u16, pressed)
+            }
+            InputPacketKind::KeyUnicode => {
+                let pressed = packet.buttons != 0;
+                self.send_unicode_char(packet.code, pressed)
             }
             InputPacketKind::TouchContact => self.inject_touch(packet),
             _ => Ok(()),

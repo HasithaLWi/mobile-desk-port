@@ -1,11 +1,14 @@
 package dev.deskbridge.app.net
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import dev.deskbridge.app.media.CameraStreamer
 import dev.deskbridge.app.media.MicStreamer
 import dev.deskbridge.app.media.SensorStreamer
+import dev.deskbridge.app.service.RemoteControlBridge
 import dev.deskbridge.app.util.CrashLogStore
 import dev.deskbridge.protocol.BridgeClient
 import dev.deskbridge.protocol.Channel
@@ -79,7 +82,10 @@ object BridgeSessionManager {
     private var audioSenderJob: Job? = null
     private var udpSenderJob: Job? = null
 
-    private var videoQueue = CoroutineChannel<ByteArray>(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private var appContext: Context? = null
+    @Volatile
+    private var lastClipboardText: String? = null
+    private var videoQueue = CoroutineChannel<ByteArray>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private var audioQueue = CoroutineChannel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private var udpQueue = CoroutineChannel<Pair<Channel, InputPacket>>(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -104,7 +110,10 @@ object BridgeSessionManager {
         udpPort: Int,
         pairingToken: String,
         deviceName: String,
+        context: Context? = null,
+        expectedSpki: ByteArray? = null,
     ) {
+        if (context != null) appContext = context.applicationContext
         val cleanHost = host.trim()
         val cleanToken = pairingToken.trim()
         connectJob?.cancel()
@@ -131,6 +140,21 @@ object BridgeSessionManager {
                     connectTimeoutMs = 5_000,
                     readTimeoutAfterPairMs = 0,
                 )
+                if (expectedSpki != null && !paired.hostIdentitySpki.contentEquals(expectedSpki)) {
+                    throw SecurityException("PC identity key changed! Forget this PC and scan QR again.")
+                }
+                appContext?.let { ctx ->
+                    TrustedPeerStore.save(
+                        context = ctx,
+                        deviceId = paired.hostDeviceId,
+                        hostName = paired.hostDeviceName,
+                        spkiDer = paired.hostIdentitySpki,
+                        lastIp = cleanHost,
+                        controlPort = controlPort,
+                        udpPort = udpPort,
+                        token = cleanToken,
+                    )
+                }
                 val elapsedMs = System.currentTimeMillis() - startedAt
                 client = newClient
                 lastActivityMs = System.currentTimeMillis()
@@ -216,7 +240,7 @@ object BridgeSessionManager {
     }
 
     private fun startSessionWorkers(active: BridgeClient) {
-        videoQueue = CoroutineChannel(capacity = 2, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        videoQueue = CoroutineChannel(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         audioQueue = CoroutineChannel(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         udpQueue = CoroutineChannel(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -287,10 +311,28 @@ object BridgeSessionManager {
                         )
                     }
                     env.clipboard?.let { clip ->
-                        val preview = clip.data_.utf8().take(60)
-                        _state.value = _state.value.copy(
-                            status = "Clipboard received from PC (${preview.length} chars)",
-                        )
+                        val text = clip.data_.utf8()
+                        if (text.isNotEmpty() && text != lastClipboardText) {
+                            lastClipboardText = text
+                            val ctx = appContext
+                            if (ctx != null) {
+                                scope.launch(Dispatchers.Main) {
+                                    runCatching {
+                                        val mgr = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        mgr.setPrimaryClip(ClipData.newPlainText("MobiDock", text))
+                                    }
+                                }
+                            }
+                            _state.value = _state.value.copy(
+                                status = "Clipboard synced from PC (${text.length} chars)",
+                            )
+                        }
+                    }
+                    env.remote_input?.let { cmd ->
+                        RemoteControlBridge.remoteInputHandler?.invoke(cmd)
+                    }
+                    env.notification_action?.let { action ->
+                        RemoteControlBridge.notificationActionHandler?.invoke(action)
                     }
                 }
             }.onFailure { err ->
@@ -333,11 +375,11 @@ object BridgeSessionManager {
         )
     }
 
-    fun reportScreenShareFrames(count: Int, width: Int, height: Int) {
+    fun reportScreenShareFrames(count: Int, width: Int, height: Int, codecLabel: String = "H.264") {
         _state.value = _state.value.copy(
             screenShareActive = true,
             screenFramesSent = count,
-            status = "Sharing screen (${width}x${height} · $count frames)",
+            status = "Sharing $codecLabel (${width}x${height} · $count frames)",
         )
     }
 
@@ -490,11 +532,18 @@ object BridgeSessionManager {
         sendInput(InputPacket(kind = InputPacketKind.KEY_ACTION, buttons = 0, code = vkCode))
     }
 
+    fun tapChar(ch: Char) {
+        val code = ch.code.toUInt()
+        sendInput(InputPacket(kind = InputPacketKind.KEY_UNICODE, buttons = 1, code = code))
+        sendInput(InputPacket(kind = InputPacketKind.KEY_UNICODE, buttons = 0, code = code))
+    }
+
     fun sendClipboard(text: String) {
         val active = client ?: run {
             _state.value = _state.value.copy(status = "Connect to your PC before sending clipboard.")
             return
         }
+        lastClipboardText = text
         val seq = clipboardSeq.getAndIncrement()
         scope.launch {
             runCatching {

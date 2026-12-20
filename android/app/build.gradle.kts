@@ -22,8 +22,8 @@ android {
         applicationId = "dev.deskbridge.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.1.5"
+        versionCode = 6
+        versionName = "0.2.0"
         resValue("string", "app_name", "MobiDock")
     }
 
@@ -32,12 +32,14 @@ android {
         create("standard") {
             dimension = "edition"
             buildConfigField("boolean", "NOTIFICATIONS_SUPPORTED", "false")
+            buildConfigField("boolean", "SCREEN_CONTROL_SUPPORTED", "false")
             buildConfigField("String", "EDITION_LABEL", "\"Standard (Play Protect Friendly)\"")
         }
         create("full") {
             dimension = "edition"
             buildConfigField("boolean", "NOTIFICATIONS_SUPPORTED", "true")
-            buildConfigField("String", "EDITION_LABEL", "\"Full (Includes Notification Mirroring)\"")
+            buildConfigField("boolean", "SCREEN_CONTROL_SUPPORTED", "true")
+            buildConfigField("String", "EDITION_LABEL", "\"Full (Notifications + Screen Control)\"")
         }
     }
 

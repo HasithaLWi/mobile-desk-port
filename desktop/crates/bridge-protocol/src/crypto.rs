@@ -49,6 +49,16 @@ impl DeviceIdentity {
         }
     }
 
+    pub fn to_secret_bytes(&self) -> [u8; 32] {
+        self.signing_key.to_bytes().into()
+    }
+
+    pub fn from_secret_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let signing_key =
+            SigningKey::from_slice(bytes).map_err(|_| CryptoError::InvalidPublicKey)?;
+        Ok(Self { signing_key })
+    }
+
     pub fn verifying_key(&self) -> VerifyingKey {
         *self.signing_key.verifying_key()
     }

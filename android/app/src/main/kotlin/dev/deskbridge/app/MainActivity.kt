@@ -73,8 +73,11 @@ import androidx.fragment.app.FragmentActivity
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import dev.deskbridge.app.media.StreamQuality
+import dev.deskbridge.app.media.StreamQualityPrefs
 import dev.deskbridge.app.net.BridgeSessionManager
 import dev.deskbridge.app.net.NsdDiscoveryAdapter
+import dev.deskbridge.app.net.TrustedPeerStore
 import dev.deskbridge.app.security.BiometricAuthHelper
 import dev.deskbridge.app.service.PeripheralBridgeService
 import dev.deskbridge.app.service.ScreenShareService
@@ -255,6 +258,7 @@ private fun MobiDockApp(
             },
             onInputPacket = { pkt -> BridgeSessionManager.sendInput(pkt) },
             onTapKey = { vk -> BridgeSessionManager.tapKey(vk) },
+            onTapChar = { ch -> BridgeSessionManager.tapChar(ch) },
             onExit = {
                 fullscreenActive = false
                 onSetImmersive(false)
@@ -278,10 +282,14 @@ private fun MobiDockApp(
     }
     val discoveredPeers by nsdAdapter.peers.collectAsState()
 
-    var hostIp by remember { mutableStateOf("192.168.8.100") }
-    var controlPort by remember { mutableStateOf("47200") }
-    var udpPort by remember { mutableStateOf("47201") }
-    var pairingToken by remember { mutableStateOf("842910") }
+    var trustedPeer by remember { mutableStateOf(TrustedPeerStore.load(context)) }
+    var streamQuality by remember { mutableStateOf(StreamQualityPrefs.load(context)) }
+    var autoTried by remember { mutableStateOf(false) }
+
+    var hostIp by remember { mutableStateOf(trustedPeer?.lastIp ?: "192.168.8.100") }
+    var controlPort by remember { mutableStateOf((trustedPeer?.controlPort ?: 47200).toString()) }
+    var udpPort by remember { mutableStateOf((trustedPeer?.udpPort ?: 47201).toString()) }
+    var pairingToken by remember { mutableStateOf(trustedPeer?.token ?: "842910") }
     var showManualIp by remember { mutableStateOf(false) }
     var showAbout by remember { mutableStateOf(false) }
     var showCrashLog by remember { mutableStateOf(false) }
@@ -342,7 +350,13 @@ private fun MobiDockApp(
         }
     }
 
-    fun startForegroundAndConnect(ip: String, tcp: Int, udp: Int, token: String) {
+    fun startForegroundAndConnect(
+        ip: String,
+        tcp: Int,
+        udp: Int,
+        token: String,
+        expectedSpki: ByteArray? = null,
+    ) {
         localStatus = ""
         runCatching {
             val svc = Intent(context, PeripheralBridgeService::class.java)
@@ -360,7 +374,27 @@ private fun MobiDockApp(
             udpPort = udp,
             pairingToken = token,
             deviceName = "${Build.MANUFACTURER} ${Build.MODEL}",
+            context = context,
+            expectedSpki = expectedSpki,
         )
+    }
+
+    LaunchedEffect(sessionState.connected) {
+        if (sessionState.connected) {
+            trustedPeer = TrustedPeerStore.load(context)
+        }
+    }
+
+    LaunchedEffect(discoveredPeers, trustedPeer) {
+        val saved = trustedPeer ?: return@LaunchedEffect
+        if (autoTried || sessionState.connected || sessionState.connecting) return@LaunchedEffect
+        val match = discoveredPeers.firstOrNull { it.deviceId == saved.deviceId } ?: return@LaunchedEffect
+        autoTried = true
+        hostIp = match.host
+        controlPort = match.controlPort.toString()
+        udpPort = match.udpPort.toString()
+        pairingToken = saved.token
+        startForegroundAndConnect(match.host, match.controlPort, match.udpPort, saved.token, saved.spkiBytes())
     }
 
     fun scanQrAndPair() {
@@ -417,6 +451,35 @@ private fun MobiDockApp(
                                 onClick = { showManualIp = !showManualIp },
                             ) {
                                 Text(if (showManualIp) "Hide IP" else "Manual IP")
+                            }
+                        }
+                        if (trustedPeer != null && !sessionState.connected && !sessionState.connecting) {
+                            val saved = trustedPeer!!
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        startForegroundAndConnect(
+                                            saved.lastIp,
+                                            saved.controlPort,
+                                            saved.udpPort,
+                                            saved.token,
+                                            saved.spkiBytes(),
+                                        )
+                                    },
+                                ) {
+                                    Text("Reconnect ${saved.hostName}")
+                                }
+                                OutlinedButton(
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
+                                    onClick = {
+                                        TrustedPeerStore.clear(context)
+                                        trustedPeer = null
+                                        localStatus = "Forgot trusted PC."
+                                    },
+                                ) {
+                                    Text("Forget")
+                                }
                             }
                         }
                         if (discoveredPeers.isNotEmpty() && !sessionState.connected) {
@@ -509,6 +572,23 @@ private fun MobiDockApp(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Text("Screen, Camera & Tools", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text("Screen Quality", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            StreamQuality.entries.forEach { q ->
+                                FilterChip(
+                                    selected = streamQuality == q,
+                                    onClick = {
+                                        streamQuality = q
+                                        StreamQualityPrefs.save(context, q)
+                                        localStatus = "Screen quality: ${q.label} (${q.targetFps} FPS)"
+                                    },
+                                    label = { Text(q.label, fontSize = 11.sp) },
+                                )
+                            }
+                        }
                         Button(
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = cs.secondary, contentColor = cs.onSecondary),
@@ -655,6 +735,20 @@ private fun MobiDockApp(
                                     }
                                 },
                             ) { Text("Send File") }
+                        }
+                        if (BuildConfig.SCREEN_CONTROL_SUPPORTED) {
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                    }.onFailure { err ->
+                                        CrashLogStore.recordError("ScreenControl", "Settings open failed: ${err.message}", err)
+                                        localStatus = "Could not open Accessibility settings."
+                                    }
+                                },
+                            ) { Text("Enable Screen Control (PC → Phone)") }
                         }
                         if (BuildConfig.NOTIFICATIONS_SUPPORTED) {
                             OutlinedButton(

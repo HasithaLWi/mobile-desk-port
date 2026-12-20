@@ -84,6 +84,9 @@ async fn start_daemon_session(
             std::env::var_os("USERPROFILE")
                 .map(|home| PathBuf::from(home).join("Downloads").join("MobiDock"))
         });
+    cfg.identity_path = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|base| PathBuf::from(base).join("MobiDock").join("identity.key"));
 
     let daemon = Arc::new(BridgeDaemon::with_video_slot(cfg, state.video_slot.clone()));
     *state.daemon.write().await = daemon.clone();
@@ -200,9 +203,16 @@ async fn launch_native_viewport(
     if let Some(fps) = max_fps {
         cfg.max_fps = fps;
     }
+    let daemon_ref = state.daemon.clone();
+    let on_remote_input: bridge_mirror::viewport::native::RemoteInputCallback =
+        Arc::new(move |cmd| {
+            if let Ok(guard) = daemon_ref.try_read() {
+                let _ = guard.send_remote_input(cmd);
+            }
+        });
     state
         .viewport
-        .open_or_show(cfg, state.video_slot.clone())
+        .open_or_show(cfg, state.video_slot.clone(), Some(on_remote_input))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

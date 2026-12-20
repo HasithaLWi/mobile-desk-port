@@ -11,12 +11,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bridge_mirror::{decode_video_payload_to_nv12, new_live_video_slot, KeymapProfile, LiveVideoSlot};
+use bridge_mirror::{new_live_video_slot, KeymapProfile, LiveVideoSlot, VideoDecoder};
 use bridge_protocol::{
     format_pairing_uri,
     pb::{
         control_command::Payload as CmdPayload, control_envelope::Body, BiometricAuthRequest,
         ClipboardSync, ControlCommand, FileTransferAck, FileTransferComplete, NotificationAction,
+        RemoteInputCommand,
     },
     random_nonce_32, Channel, DeviceIdentity, Frame, InputPacket, InputPacketKind,
     AudioCodec, AudioFrameHeader, AUDIO_HEADER_LEN,
@@ -51,6 +52,7 @@ pub struct DaemonConfig {
     pub inject_input: bool,
     pub sync_clipboard: bool,
     pub receive_dir: Option<PathBuf>,
+    pub identity_path: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -67,8 +69,28 @@ impl Default for DaemonConfig {
             inject_input: false,
             sync_clipboard: false,
             receive_dir: None,
+            identity_path: None,
         }
     }
+}
+
+fn load_or_generate_identity(path: Option<&Path>) -> DeviceIdentity {
+    if let Some(p) = path {
+        if let Ok(bytes) = fs::read(p) {
+            if bytes.len() == 32 {
+                if let Ok(id) = DeviceIdentity::from_secret_bytes(&bytes) {
+                    return id;
+                }
+            }
+        }
+        let id = DeviceIdentity::generate();
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(p, id.to_secret_bytes());
+        return id;
+    }
+    DeviceIdentity::generate()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,6 +258,8 @@ pub struct BridgeDaemon {
     action_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<NotificationAction>>>,
     auth_tx: mpsc::UnboundedSender<BiometricAuthRequest>,
     auth_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<BiometricAuthRequest>>>,
+    remote_input_tx: mpsc::UnboundedSender<RemoteInputCommand>,
+    remote_input_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<RemoteInputCommand>>>,
 }
 
 impl BridgeDaemon {
@@ -247,6 +271,8 @@ impl BridgeDaemon {
         let keymap = KeymapProfile::default();
         let (action_tx, action_rx) = mpsc::unbounded_channel();
         let (auth_tx, auth_rx) = mpsc::unbounded_channel();
+        let (remote_input_tx, remote_input_rx) = mpsc::unbounded_channel();
+        let identity = Arc::new(load_or_generate_identity(config.identity_path.as_deref()));
         let host_ips = list_local_ipv4s();
         let selected_ip = host_ips
             .first()
@@ -275,7 +301,7 @@ impl BridgeDaemon {
         };
         Self {
             config,
-            identity: Arc::new(DeviceIdentity::generate()),
+            identity,
             snapshot: Arc::new(RwLock::new(snapshot)),
             keymap: Arc::new(RwLock::new(keymap)),
             video_slot,
@@ -284,6 +310,8 @@ impl BridgeDaemon {
             action_rx: tokio::sync::Mutex::new(Some(action_rx)),
             auth_tx,
             auth_rx: tokio::sync::Mutex::new(Some(auth_rx)),
+            remote_input_tx,
+            remote_input_rx: tokio::sync::Mutex::new(Some(remote_input_rx)),
         }
     }
 
@@ -308,6 +336,12 @@ impl BridgeDaemon {
         self.action_tx
             .send(action)
             .map_err(|_| "active session not listening for notification actions".into())
+    }
+
+    pub fn send_remote_input(&self, cmd: RemoteInputCommand) -> Result<(), String> {
+        self.remote_input_tx
+            .send(cmd)
+            .map_err(|_| "no active phone session".into())
     }
 
     pub async fn request_biometric_approval(&self, action_label: String) -> Result<String, String> {
@@ -410,6 +444,7 @@ impl BridgeDaemon {
 
         let mut action_rx = self.action_rx.lock().await.take();
         let mut auth_rx = self.auth_rx.lock().await.take();
+        let mut remote_input_rx = self.remote_input_rx.lock().await.take();
         let _ = self
             .run_session(
                 stream,
@@ -417,6 +452,7 @@ impl BridgeDaemon {
                 session,
                 &mut action_rx,
                 &mut auth_rx,
+                &mut remote_input_rx,
                 false,
                 None,
             )
@@ -497,6 +533,7 @@ impl BridgeDaemon {
 
         let mut action_rx = self.action_rx.lock().await.take();
         let mut auth_rx = self.auth_rx.lock().await.take();
+        let mut remote_input_rx = self.remote_input_rx.lock().await.take();
 
         loop {
             let accept_res = tokio::select! {
@@ -559,6 +596,7 @@ impl BridgeDaemon {
                     session,
                     &mut action_rx,
                     &mut auth_rx,
+                    &mut remote_input_rx,
                     true,
                     Some(&mut shutdown_rx),
                 )
@@ -597,12 +635,14 @@ impl BridgeDaemon {
         mut session: bridge_transport::PairedSession,
         action_rx: &mut Option<mpsc::UnboundedReceiver<NotificationAction>>,
         auth_rx: &mut Option<mpsc::UnboundedReceiver<BiometricAuthRequest>>,
+        remote_input_rx: &mut Option<mpsc::UnboundedReceiver<RemoteInputCommand>>,
         enable_host_heartbeat: bool,
         mut shutdown_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> String {
         let mut injector = default_input_injector(self.config.inject_input);
         let clipboard = default_clipboard_port(self.config.sync_clipboard);
         let mut video_shm = SharedVideoPublisher::open_default();
+        let mut video_decoder = VideoDecoder::new();
         let mut audio_jitter = AudioJitterBuffer::new(48_000, 1, 60);
         let mut last_clip_seq = clipboard.sequence_number();
         let mut last_written_clip: Option<String> = None;
@@ -806,8 +846,8 @@ impl BridgeDaemon {
                             }
                         }
                         Channel::Video => {
-                            // Decode outside the snapshot write lock so UI polling stays instant.
-                            let decoded = decode_video_payload_to_nv12(&frame.payload);
+                            // Decode (H.264 stateful or JPEG fallback) outside snapshot write lock.
+                            let decoded = video_decoder.decode_payload(&frame.payload);
                             let mut resolution = None;
                             let mut did_decode = false;
                             if let Ok(Some((hdr, nv12))) = decoded {
@@ -971,6 +1011,19 @@ impl BridgeDaemon {
                         }
                     }
                 }
+                Some(remote_cmd) = async {
+                    match remote_input_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    seq += 1;
+                    if let Ok(out) = encode_control(seq, Body::RemoteInput(remote_cmd)) {
+                        if let Err(e) = write_frame(&mut stream, &out).await {
+                            break format!("connection lost ({e})");
+                        }
+                    }
+                }
             }
         };
 
@@ -990,10 +1043,20 @@ mod tests {
     async fn daemon_initializes_snapshot_and_keymap() {
         let daemon = BridgeDaemon::new(DaemonConfig::default());
         let snap = daemon.snapshot().await;
-        assert_eq!(snap.version, "0.1.5");
+        assert_eq!(snap.version, "0.2.0");
         assert_eq!(snap.control_port, DEFAULT_CONTROL_PORT);
         assert_eq!(snap.active_keymap, "Default Touch + Keyboard");
         assert!(snap.pairing_uri.starts_with("deskbridge://pair?"));
+    }
+
+    #[test]
+    fn persistent_identity_roundtrips_from_disk() {
+        let path = std::env::temp_dir().join(format!("mobidock-id-{}.key", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let first = load_or_generate_identity(Some(&path));
+        let second = load_or_generate_identity(Some(&path));
+        assert_eq!(first.public_key_spki_der(), second.public_key_spki_der());
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

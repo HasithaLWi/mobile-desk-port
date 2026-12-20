@@ -4,12 +4,30 @@ import android.app.Notification
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import dev.deskbridge.app.net.BridgeSessionManager
+import dev.deskbridge.protocol.proto.NotificationAction
 
 /**
- * Mirrors Android notifications to the paired Windows desktop when the user grants
- * Notification Access in system settings.
+ * Mirrors Android notifications to the paired Windows desktop and executes remote Dismiss actions
+ * when the user grants Notification Access in system settings.
  */
 class BridgeNotificationListener : NotificationListenerService() {
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        RemoteControlBridge.notificationActionHandler = { action -> handleAction(action) }
+    }
+
+    override fun onListenerDisconnected() {
+        RemoteControlBridge.notificationActionHandler = null
+        super.onListenerDisconnected()
+    }
+
+    private fun handleAction(action: NotificationAction) {
+        if (action.notification_id.isBlank()) return
+        if (action.action_label.equals("dismiss", ignoreCase = true)) {
+            runCatching { cancelNotification(action.notification_id) }
+        }
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         val statusBar = sbn ?: return
         if (statusBar.packageName == packageName) return

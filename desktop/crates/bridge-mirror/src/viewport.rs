@@ -2,6 +2,55 @@ use serde::{Deserialize, Serialize};
 
 pub const NV12_SHADER_WGSL: &str = include_str!("shader.wgsl");
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectF {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Computes the largest aspect-ratio-preserving rectangle centered inside `(win_w, win_h)`.
+pub fn fit_aspect_rect(win_w: f32, win_h: f32, frame_w: f32, frame_h: f32) -> RectF {
+    let ww = win_w.max(1.0);
+    let wh = win_h.max(1.0);
+    let fw = frame_w.max(1.0);
+    let fh = frame_h.max(1.0);
+    let win_aspect = ww / wh;
+    let frame_aspect = fw / fh;
+    if frame_aspect > win_aspect {
+        let h = (ww / frame_aspect).min(wh);
+        RectF {
+            x: 0.0,
+            y: (wh - h) * 0.5,
+            w: ww,
+            h,
+        }
+    } else {
+        let w = (wh * frame_aspect).min(ww);
+        RectF {
+            x: (ww - w) * 0.5,
+            y: 0.0,
+            w,
+            h: wh,
+        }
+    }
+}
+
+/// Maps a window pixel coordinate into normalized `[0.0, 1.0]` coordinates inside `rect`.
+/// Returns `None` when the pointer is inside the black letterbox/pillarbox area.
+pub fn map_point_to_video(px: f32, py: f32, rect: RectF) -> Option<(f32, f32)> {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return None;
+    }
+    if px < rect.x || px > rect.x + rect.w || py < rect.y || py > rect.y + rect.h {
+        return None;
+    }
+    let nx = ((px - rect.x) / rect.w).clamp(0.0, 1.0);
+    let ny = ((py - rect.y) / rect.h).clamp(0.0, 1.0);
+    Some((nx, ny))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewportConfig {
     pub title: String,
@@ -92,15 +141,19 @@ pub mod native {
         time::{Duration, Instant},
     };
 
-    use super::{Nv12Frame, ViewportConfig, NV12_SHADER_WGSL};
+    use super::{fit_aspect_rect, map_point_to_video, Nv12Frame, RectF, ViewportConfig, NV12_SHADER_WGSL};
     use crate::decoder::LiveVideoSlot;
+    use bridge_protocol::pb::{RemoteInputCommand, RemoteInputKind};
     use winit::{
         application::ApplicationHandler,
         dpi::LogicalSize,
-        event::WindowEvent,
+        event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
         event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-        window::{Window, WindowAttributes, WindowId},
+        keyboard::{Key, ModifiersState, NamedKey},
+        window::{Fullscreen, Window, WindowAttributes, WindowId},
     };
+
+    pub type RemoteInputCallback = Arc<dyn Fn(RemoteInputCommand) + Send + Sync>;
 
     #[derive(Debug, Clone)]
     enum ViewportCommand {
@@ -138,6 +191,7 @@ pub mod native {
             &self,
             config: ViewportConfig,
             video_slot: LiveVideoSlot,
+            on_remote_input: Option<RemoteInputCallback>,
         ) -> Result<String, String> {
             let mut guard = self
                 .inner
@@ -185,10 +239,15 @@ pub mod native {
                     let mut app = ViewportApp {
                         config,
                         video_slot: Some(video_slot),
+                        on_remote_input,
                         last_seq: 0,
                         has_live_frame: false,
                         live_w: 0,
                         live_h: 0,
+                        cursor_pos: (0.0, 0.0),
+                        dragging: false,
+                        last_move_sent: Instant::now(),
+                        modifiers: ModifiersState::empty(),
                         visible: visible_thread,
                         ready_tx: Some((init_tx, proxy)),
                         window: None,
@@ -455,6 +514,15 @@ pub mod native {
             }
         }
 
+        fn current_video_rect(&self) -> RectF {
+            fit_aspect_rect(
+                self.config.width as f32,
+                self.config.height as f32,
+                self.frame_w as f32,
+                self.frame_h as f32,
+            )
+        }
+
         fn render(&mut self) {
             let output = match self.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(tex)
@@ -465,6 +533,7 @@ pub mod native {
                 }
                 _ => return,
             };
+            let rect = self.current_video_rect();
             let view = output
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -490,6 +559,7 @@ pub mod native {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
+                pass.set_viewport(rect.x, rect.y, rect.w.max(1.0), rect.h.max(1.0), 0.0, 1.0);
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.draw(0..3, 0..1);
@@ -502,10 +572,15 @@ pub mod native {
     struct ViewportApp {
         config: ViewportConfig,
         video_slot: Option<LiveVideoSlot>,
+        on_remote_input: Option<RemoteInputCallback>,
         last_seq: u64,
         has_live_frame: bool,
         live_w: u32,
         live_h: u32,
+        cursor_pos: (f32, f32),
+        dragging: bool,
+        last_move_sent: Instant,
+        modifiers: ModifiersState,
         visible: Arc<AtomicBool>,
         ready_tx: Option<(
             mpsc::SyncSender<Result<EventLoopProxy<ViewportCommand>, String>>,
@@ -516,6 +591,16 @@ pub mod native {
     }
 
     impl ViewportApp {
+        fn emit_remote(&self, cmd: RemoteInputCommand) {
+            if let Some(cb) = &self.on_remote_input {
+                cb(cmd);
+            }
+        }
+
+        fn mapped_cursor(&self) -> Option<(f32, f32)> {
+            let rect = self.renderer.as_ref()?.current_video_rect();
+            map_point_to_video(self.cursor_pos.0, self.cursor_pos.1, rect)
+        }
         fn current_title(&self) -> String {
             if self.has_live_frame {
                 format!("{} ({}×{})", self.config.title, self.live_w, self.live_h)
@@ -663,6 +748,183 @@ pub mod native {
                         }
                     }
                 }
+                WindowEvent::ModifiersChanged(mods) => {
+                    self.modifiers = mods.state();
+                }
+                WindowEvent::CursorMoved { position, .. } => {
+                    self.cursor_pos = (position.x as f32, position.y as f32);
+                    if self.dragging
+                        && self.last_move_sent.elapsed() >= Duration::from_millis(24)
+                    {
+                        if let Some((nx, ny)) = self.mapped_cursor() {
+                            self.last_move_sent = Instant::now();
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputMove as i32,
+                                x: nx,
+                                y: ny,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    if !self.has_live_frame {
+                        return;
+                    }
+                    match (button, state) {
+                        (MouseButton::Left, ElementState::Pressed) => {
+                            if let Some((nx, ny)) = self.mapped_cursor() {
+                                self.dragging = true;
+                                self.last_move_sent = Instant::now();
+                                self.emit_remote(RemoteInputCommand {
+                                    kind: RemoteInputKind::RemoteInputDown as i32,
+                                    x: nx,
+                                    y: ny,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        (MouseButton::Left, ElementState::Released) => {
+                            if self.dragging {
+                                self.dragging = false;
+                                let (nx, ny) = self.mapped_cursor().unwrap_or((0.5, 0.5));
+                                self.emit_remote(RemoteInputCommand {
+                                    kind: RemoteInputKind::RemoteInputUp as i32,
+                                    x: nx,
+                                    y: ny,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        (MouseButton::Right, ElementState::Pressed) => {
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputBack as i32,
+                                ..Default::default()
+                            });
+                        }
+                        (MouseButton::Middle, ElementState::Pressed) => {
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputHome as i32,
+                                ..Default::default()
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    if !self.has_live_frame {
+                        return;
+                    }
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => (x, y),
+                        MouseScrollDelta::PixelDelta(pos) => {
+                            (pos.x as f32 / 40.0, pos.y as f32 / 40.0)
+                        }
+                    };
+                    if let Some((nx, ny)) = self.mapped_cursor() {
+                        self.emit_remote(RemoteInputCommand {
+                            kind: RemoteInputKind::RemoteInputScroll as i32,
+                            x: nx,
+                            y: ny,
+                            dx,
+                            dy,
+                            ..Default::default()
+                        });
+                    }
+                }
+                WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::F11) => {
+                            if let Some(win) = &self.window {
+                                let next = if win.fullscreen().is_some() {
+                                    None
+                                } else {
+                                    Some(Fullscreen::Borderless(None))
+                                };
+                                win.set_fullscreen(next);
+                            }
+                        }
+                        Key::Named(NamedKey::Escape) => {
+                            if let Some(win) = &self.window {
+                                if win.fullscreen().is_some() {
+                                    win.set_fullscreen(None);
+                                    return;
+                                }
+                            }
+                            if self.has_live_frame {
+                                self.emit_remote(RemoteInputCommand {
+                                    kind: RemoteInputKind::RemoteInputBack as i32,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                        Key::Named(NamedKey::Backspace) if self.has_live_frame => {
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputKey as i32,
+                                keycode: 67, // KEYCODE_DEL
+                                ..Default::default()
+                            });
+                        }
+                        Key::Named(NamedKey::Enter) if self.has_live_frame => {
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputKey as i32,
+                                keycode: 66, // KEYCODE_ENTER
+                                ..Default::default()
+                            });
+                        }
+                        Key::Named(NamedKey::Tab) if self.has_live_frame => {
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputKey as i32,
+                                keycode: 61, // KEYCODE_TAB
+                                ..Default::default()
+                            });
+                        }
+                        Key::Named(NamedKey::ArrowUp) if self.has_live_frame => {
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputKey as i32,
+                                keycode: 19,
+                                ..Default::default()
+                            });
+                        }
+                        Key::Named(NamedKey::ArrowDown) if self.has_live_frame => {
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputKey as i32,
+                                keycode: 20,
+                                ..Default::default()
+                            });
+                        }
+                        Key::Named(NamedKey::ArrowLeft) if self.has_live_frame => {
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputKey as i32,
+                                keycode: 21,
+                                ..Default::default()
+                            });
+                        }
+                        Key::Named(NamedKey::ArrowRight) if self.has_live_frame => {
+                            self.emit_remote(RemoteInputCommand {
+                                kind: RemoteInputKind::RemoteInputKey as i32,
+                                keycode: 22,
+                                ..Default::default()
+                            });
+                        }
+                        _ if self.has_live_frame
+                            && !self.modifiers.control_key()
+                            && !self.modifiers.alt_key() =>
+                        {
+                            if let Some(txt) = &event.text {
+                                let s = txt.as_str();
+                                if !s.is_empty() && !s.chars().all(|c| c.is_control()) {
+                                    self.emit_remote(RemoteInputCommand {
+                                        kind: RemoteInputKind::RemoteInputText as i32,
+                                        text: s.to_string(),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -684,10 +946,15 @@ pub mod native {
         let mut app = ViewportApp {
             config,
             video_slot,
+            on_remote_input: None,
             last_seq: 0,
             has_live_frame: false,
             live_w: 0,
             live_h: 0,
+            cursor_pos: (0.0, 0.0),
+            dragging: false,
+            last_move_sent: Instant::now(),
+            modifiers: ModifiersState::empty(),
             visible: Arc::new(AtomicBool::new(true)),
             ready_tx: None,
             window: None,
@@ -710,5 +977,19 @@ mod tests {
         let slate = Nv12Frame::waiting_slate(320, 640);
         assert_eq!(slate.y_plane.len(), 320 * 640);
         assert_eq!(slate.uv_plane.len(), (320 / 2) * (640 / 2) * 2);
+    }
+
+    #[test]
+    fn aspect_fit_and_coord_mapping_letterbox_correctly() {
+        // Portrait 720x1600 (0.45) inside wide 1000x800 window -> pillarboxed horizontally.
+        let r = fit_aspect_rect(1000.0, 800.0, 720.0, 1600.0);
+        assert!((r.h - 800.0).abs() < 0.01);
+        assert!((r.w - 360.0).abs() < 0.01);
+        assert!((r.x - 320.0).abs() < 0.01);
+        assert_eq!(map_point_to_video(100.0, 400.0, r), None); // Left bar
+        assert_eq!(map_point_to_video(900.0, 400.0, r), None); // Right bar
+        let (nx, ny) = map_point_to_video(500.0, 400.0, r).unwrap();
+        assert!((nx - 0.5).abs() < 0.01);
+        assert!((ny - 0.5).abs() < 0.01);
     }
 }

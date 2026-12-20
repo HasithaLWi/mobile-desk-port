@@ -14,33 +14,44 @@ import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.view.Surface
 import androidx.core.content.IntentCompat
+import dev.deskbridge.app.media.StreamQuality
+import dev.deskbridge.app.media.StreamQualityPrefs
 import dev.deskbridge.app.net.BridgeSessionManager
 import dev.deskbridge.app.util.CrashLogStore
 import dev.deskbridge.protocol.VideoCodec
 import dev.deskbridge.protocol.VideoFrameHeader
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * In-app screen sharing over Wi-Fi using Android `MediaProjection`.
- * Follows Android 14-16 strict rules: `startForeground(MEDIA_PROJECTION)` FIRST,
- * then `getMediaProjection`, then `registerCallback`, then `createVirtualDisplay`.
- * All platform entrypoints are guarded so failures report cleanly instead of crashing the app.
+ * Prefers hardware H.264 (`MediaCodec` Surface input → zero CPU pixel copy) at up to native
+ * phone resolution and 30 FPS, with automatic JPEG fallback if an OEM encoder fails.
  */
 class ScreenShareService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-    private var thread: HandlerThread? = null
-    private var handler: Handler? = null
+    private var codec: MediaCodec? = null
+    private var inputSurface: Surface? = null
+    private var drainThread: Thread? = null
+    private val draining = AtomicBoolean(false)
+    private var bgThread: HandlerThread? = null
+    private var bgHandler: Handler? = null
     private var lastFrameMs: Long = 0L
     private var frameCount: Int = 0
+    private var csdBytes: ByteArray? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -110,10 +121,10 @@ class ScreenShareService : Service() {
             ?: error("Android returned null MediaProjection token")
         mediaProjection = projection
 
-        val bgThread = HandlerThread("MobiDockScreenShare").apply { start() }
-        val bgHandler = Handler(bgThread.looper)
-        thread = bgThread
-        handler = bgHandler
+        val thread = HandlerThread("MobiDockScreenShare").apply { start() }
+        val handler = Handler(thread.looper)
+        bgThread = thread
+        bgHandler = handler
 
         projection.registerCallback(
             object : MediaProjection.Callback() {
@@ -122,16 +133,153 @@ class ScreenShareService : Service() {
                     stopSelf()
                 }
             },
-            bgHandler,
+            handler,
         )
 
+        val quality = StreamQualityPrefs.load(this)
         val metrics = resources.displayMetrics
-        val targetWidth = 540
-        val scale = targetWidth.toFloat() / metrics.widthPixels.coerceAtLeast(1)
-        val capW = targetWidth
-        val capH = ((metrics.heightPixels * scale).toInt().coerceAtLeast(2)) and 1.inv()
+        val (capW, capH) = quality.resolveSize(metrics.widthPixels, metrics.heightPixels)
 
-        val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+        val h264Ok = runCatching {
+            startH264Capture(projection, capW, capH, metrics.densityDpi, quality, handler)
+        }.onFailure { err ->
+            CrashLogStore.recordError(
+                "ScreenShare",
+                "H.264 encoder unavailable (${err.message}); falling back to JPEG.",
+                err,
+            )
+            releaseMediaObjectsOnly()
+        }.isSuccess
+
+        if (!h264Ok) {
+            startJpegFallbackCapture(projection, capW, capH, metrics.densityDpi, quality, handler)
+        }
+    }
+
+    private fun startH264Capture(
+        projection: MediaProjection,
+        capW: Int,
+        capH: Int,
+        densityDpi: Int,
+        quality: StreamQuality,
+        handler: Handler,
+    ) {
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, capW, capH).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, quality.bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, quality.targetFps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { setInteger(MediaFormat.KEY_LATENCY, 0) }
+            }
+        }
+
+        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val surf = enc.createInputSurface()
+        enc.start()
+
+        codec = enc
+        inputSurface = surf
+        csdBytes = null
+        frameCount = 0
+
+        virtualDisplay = projection.createVirtualDisplay(
+            "MobiDockScreen",
+            capW,
+            capH,
+            densityDpi,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            surf,
+            null,
+            handler,
+        )
+
+        draining.set(true)
+        drainThread = Thread({
+            val info = MediaCodec.BufferInfo()
+            try {
+                while (draining.get()) {
+                    val outIdx = enc.dequeueOutputBuffer(info, 10_000L)
+                    if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) continue
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val fmt = enc.outputFormat
+                        val sps = fmt.getByteBuffer("csd-0")
+                        val pps = fmt.getByteBuffer("csd-1")
+                        if (sps != null && pps != null) {
+                            val combined = ByteArray(sps.remaining() + pps.remaining())
+                            val spsLen = sps.remaining()
+                            sps.duplicate().get(combined, 0, spsLen)
+                            pps.duplicate().get(combined, spsLen, pps.remaining())
+                            csdBytes = combined
+                        }
+                        continue
+                    }
+                    if (outIdx >= 0) {
+                        val outBuf = enc.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val chunk = ByteArray(info.size)
+                            outBuf.get(chunk)
+
+                            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (isConfig) {
+                                csdBytes = chunk
+                            } else {
+                                val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                                val payloadBytes = if (isKey && csdBytes != null) {
+                                    csdBytes!! + chunk
+                                } else {
+                                    chunk
+                                }
+                                val hdr = VideoFrameHeader(
+                                    codec = VideoCodec.H264_ANNEX_B,
+                                    flags = if (isKey) 1 else 0,
+                                    width = capW,
+                                    height = capH,
+                                    ptsUs = info.presentationTimeUs,
+                                ).encode()
+                                BridgeSessionManager.sendVideoFrame(hdr + payloadBytes)
+                                frameCount += 1
+                                if (frameCount == 1 || frameCount % 30 == 0) {
+                                    BridgeSessionManager.reportScreenShareFrames(
+                                        frameCount,
+                                        capW,
+                                        capH,
+                                        "H.264",
+                                    )
+                                }
+                            }
+                        }
+                        enc.releaseOutputBuffer(outIdx, false)
+                    }
+                }
+            } catch (t: Throwable) {
+                if (draining.get()) {
+                    CrashLogStore.recordError("ScreenShare", "H.264 drain stopped: ${t.message}", t)
+                }
+            }
+        }, "MobiDockH264Drain").apply { start() }
+
+        BridgeSessionManager.reportScreenShareState(true, "Sharing screen H.264 (${capW}x${capH})")
+    }
+
+    private fun startJpegFallbackCapture(
+        projection: MediaProjection,
+        capW: Int,
+        capH: Int,
+        densityDpi: Int,
+        quality: StreamQuality,
+        handler: Handler,
+    ) {
+        val jpegScale = (540f / minOf(capW, capH).coerceAtLeast(1)).coerceAtMost(1f)
+        val jw = ((capW * jpegScale).toInt().coerceAtLeast(2)) and 1.inv()
+        val jh = ((capH * jpegScale).toInt().coerceAtLeast(2)) and 1.inv()
+        val minIntervalMs = (1000L / quality.targetFps.coerceIn(10, 15))
+
+        val reader = ImageReader.newInstance(jw, jh, PixelFormat.RGBA_8888, 2)
         imageReader = reader
         frameCount = 0
 
@@ -142,7 +290,7 @@ class ScreenShareService : Service() {
             var cropped: Bitmap? = null
             try {
                 val now = System.currentTimeMillis()
-                if (now - lastFrameMs < MIN_INTERVAL_MS) return@setOnImageAvailableListener
+                if (now - lastFrameMs < minIntervalMs) return@setOnImageAvailableListener
                 lastFrameMs = now
 
                 val plane = image.planes[0]
@@ -164,7 +312,7 @@ class ScreenShareService : Service() {
                 }
 
                 val out = ByteArrayOutputStream(48 * 1024)
-                cropped!!.compress(Bitmap.CompressFormat.JPEG, 65, out)
+                cropped!!.compress(Bitmap.CompressFormat.JPEG, 72, out)
 
                 val hdr = VideoFrameHeader(
                     codec = VideoCodec.JPEG,
@@ -175,7 +323,7 @@ class ScreenShareService : Service() {
                 BridgeSessionManager.sendVideoFrame(hdr + out.toByteArray())
                 frameCount += 1
                 if (frameCount == 1 || frameCount % 15 == 0) {
-                    BridgeSessionManager.reportScreenShareFrames(frameCount, image.width, image.height)
+                    BridgeSessionManager.reportScreenShareFrames(frameCount, image.width, image.height, "JPEG")
                 }
             } catch (t: Throwable) {
                 CrashLogStore.recordError("ScreenShareFrame", "${t::class.java.simpleName}: ${t.message}", t)
@@ -185,31 +333,43 @@ class ScreenShareService : Service() {
                 runCatching { rawBmp?.recycle() }
                 runCatching { image.close() }
             }
-        }, bgHandler)
+        }, handler)
 
         virtualDisplay = projection.createVirtualDisplay(
             "MobiDockScreen",
-            capW,
-            capH,
-            metrics.densityDpi,
+            jw,
+            jh,
+            densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader.surface,
             null,
-            bgHandler,
+            handler,
         )
-        BridgeSessionManager.reportScreenShareState(true, "Sharing screen (${capW}x${capH})")
+        BridgeSessionManager.reportScreenShareState(true, "Sharing screen JPEG (${jw}x${jh})")
+    }
+
+    private fun releaseMediaObjectsOnly() {
+        draining.set(false)
+        runCatching { drainThread?.join(400) }
+        drainThread = null
+        runCatching { virtualDisplay?.release() }
+        virtualDisplay = null
+        runCatching { codec?.stop() }
+        runCatching { codec?.release() }
+        codec = null
+        runCatching { inputSurface?.release() }
+        inputSurface = null
+        runCatching { imageReader?.close() }
+        imageReader = null
     }
 
     private fun stopCapture(reportStopped: Boolean) {
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = null
-        runCatching { imageReader?.close() }
-        imageReader = null
+        releaseMediaObjectsOnly()
         runCatching { mediaProjection?.stop() }
         mediaProjection = null
-        runCatching { thread?.quitSafely() }
-        thread = null
-        handler = null
+        runCatching { bgThread?.quitSafely() }
+        bgThread = null
+        bgHandler = null
         if (reportStopped) {
             BridgeSessionManager.reportScreenShareState(false, "Screen sharing stopped")
         }
@@ -253,6 +413,5 @@ class ScreenShareService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         private const val CHANNEL_ID = "mobidock_screen_share"
         private const val NOTIFICATION_ID = 1002
-        private const val MIN_INTERVAL_MS = 85L // ~12 FPS clean Wi-Fi JPEG stream
     }
 }

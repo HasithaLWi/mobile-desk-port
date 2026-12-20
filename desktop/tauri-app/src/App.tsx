@@ -60,7 +60,7 @@ interface BridgeSnapshot {
 }
 
 const FALLBACK_SNAPSHOT: BridgeSnapshot = {
-  version: "0.1.5",
+  version: "0.2.0",
   listening: false,
   host_ips: ["192.168.1.100"],
   selected_ip: "192.168.1.100",
@@ -307,7 +307,7 @@ export default function App() {
           <div className="brand">
             <h1>
               MobiDock MobileDesk Bridge
-              <span className="version-pill">v{snapshot.version || "0.1.5"}</span>
+              <span className="version-pill">v{snapshot.version || "0.2.0"}</span>
             </h1>
             <p>Private local bridge between your Android phone and Windows PC</p>
           </div>
@@ -467,8 +467,10 @@ export default function App() {
           <h2>Screen Mirroring &amp; Camera</h2>
           <p className="meta">
             Open the <strong>Live Screen</strong> window below, then tap{" "}
-            <strong>Share Screen</strong> or <strong>Start Webcam</strong> on MobiDock Android. No
-            cable or 6-digit code is needed.
+            <strong>Share Phone Screen to PC</strong> or <strong>Webcam</strong> on MobiDock Android.
+            Click/drag/scroll/type inside Live Screen to control the phone (Full edition: enable{" "}
+            <em>Screen Control</em>; press <code>F11</code> for fullscreen, right-click = Back,
+            middle-click = Home).
           </p>
           <label className="toggle">
             <input
@@ -567,7 +569,7 @@ export default function App() {
         <div className="credits-row">
           <img src={mobidockWordmark} alt="MobiDock logo" className="credits-wordmark" />
           <div className="meta">
-            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.1.5"}</strong>
+            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.2.0"}</strong>
             <br />
             Developer: <strong>HasithaLWi (Hasitha Wijesinghe)</strong> · Team:{" "}
             <strong>Zentinova</strong>

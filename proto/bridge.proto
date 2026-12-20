@@ -150,6 +150,30 @@ message BiometricAuthResponse {
   string error_message = 4;
 }
 
+enum RemoteInputKind {
+  REMOTE_INPUT_UNSPECIFIED = 0;
+  REMOTE_INPUT_TAP = 1;
+  REMOTE_INPUT_DOWN = 2;
+  REMOTE_INPUT_MOVE = 3;
+  REMOTE_INPUT_UP = 4;
+  REMOTE_INPUT_SCROLL = 5;
+  REMOTE_INPUT_TEXT = 6;
+  REMOTE_INPUT_BACK = 7;
+  REMOTE_INPUT_HOME = 8;
+  REMOTE_INPUT_RECENTS = 9;
+  REMOTE_INPUT_KEY = 10;
+}
+
+message RemoteInputCommand {
+  RemoteInputKind kind = 1;
+  float x = 2;       // Normalized [0..1] X inside phone screen
+  float y = 3;       // Normalized [0..1] Y inside phone screen
+  float dx = 4;      // Relative scroll delta X
+  float dy = 5;      // Relative scroll delta Y
+  string text = 6;   // UTF-8 text / symbol to type on phone
+  uint32 keycode = 7; // Optional virtual key / Android keycode
+}
+
 message ControlEnvelope {
   oneof body {
     DeviceHello hello = 1;
@@ -166,5 +190,6 @@ message ControlEnvelope {
     BiometricAuthResponse auth_response = 12;
     FileTransferComplete file_complete = 13;
     PairResult pair_result = 14;
+    RemoteInputCommand remote_input = 15;
   }
 }

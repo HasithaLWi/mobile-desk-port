@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_desc">Lets your paired Windows PC tap, scroll, swipe, and type inside MobiDock Live Screen. Stays strictly on your local network.</string>
+</resources>
