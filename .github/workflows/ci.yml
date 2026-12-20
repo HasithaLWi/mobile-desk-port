@@ -148,5 +148,8 @@ jobs:
       - name: Ensure gradlew is executable
         run: chmod +x android/gradlew
 
+      - name: Pre-warm Gradle and compile :core-protocol
+        run: ./android/gradlew -p android :core-protocol:classes --no-daemon --console=plain
+
       - name: Run Rust <-> Kotlin E2E harness
         run: python3 scripts/run_e2e.py

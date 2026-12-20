@@ -68,19 +68,27 @@ def main() -> int:
             f"--host 127.0.0.1 --control-port {control_port} "
             f"--udp-port {udp_port} --token {token}"
         )
-        harness = subprocess.run(
-            [
-                str(gradlew),
-                "-p",
-                str(ROOT / "android"),
-                ":core-protocol:runHarness",
-                f"--args={args_str}",
-                "--console=plain",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
+        try:
+            harness = subprocess.run(
+                [
+                    str(gradlew),
+                    "-p",
+                    str(ROOT / "android"),
+                    ":core-protocol:runHarness",
+                    f"--args={args_str}",
+                    "--no-daemon",
+                    "--console=plain",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except subprocess.TimeoutExpired as exc:
+            if exc.stdout:
+                print("--- Kotlin harness stdout (partial) ---\n", exc.stdout, file=sys.stderr)
+            if exc.stderr:
+                print("--- Kotlin harness stderr (partial) ---\n", exc.stderr, file=sys.stderr)
+            raise
         print("--- Kotlin harness stdout ---")
         print(harness.stdout)
         if harness.returncode != 0:
