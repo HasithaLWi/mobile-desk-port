@@ -3,9 +3,12 @@ package dev.deskbridge.app.net
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import dev.deskbridge.app.media.CameraStreamer
+import dev.deskbridge.app.media.MicStreamer
 import dev.deskbridge.protocol.BridgeClient
 import dev.deskbridge.protocol.Channel
 import dev.deskbridge.protocol.InputPacket
+import dev.deskbridge.protocol.InputPacketKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,11 +25,14 @@ data class SessionUiState(
     val connecting: Boolean = false,
     val hostName: String? = null,
     val sasCode: String? = null,
-    val status: String = "Disconnected",
+    val webcamActive: Boolean = false,
+    val cameraFront: Boolean = false,
+    val micActive: Boolean = false,
+    val status: String = "Disconnected — scan PC QR code or tap a discovered host.",
 )
 
 /**
- * Shared session coordinator keeping [BridgeClient] IO off the main thread.
+ * Shared session coordinator keeping [BridgeClient] IO, Camera2, and AudioRecord off the main thread.
  */
 object BridgeSessionManager {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -35,7 +41,12 @@ object BridgeSessionManager {
 
     @Volatile
     private var client: BridgeClient? = null
+    private var cameraStreamer: CameraStreamer? = null
+    private var micStreamer: MicStreamer? = null
+
     private val inputSeq = AtomicInteger(1)
+    private val videoSeq = AtomicInteger(1)
+    private val audioSeq = AtomicInteger(1)
     private val clipboardSeq = AtomicLong(1L)
 
     fun connect(
@@ -46,7 +57,7 @@ object BridgeSessionManager {
         deviceName: String,
     ) {
         if (_state.value.connecting) return
-        _state.value = SessionUiState(connecting = true, status = "Pairing with $host...")
+        _state.value = _state.value.copy(connecting = true, status = "Pairing with $host...")
         scope.launch {
             runCatching {
                 disconnectInternal()
@@ -65,6 +76,7 @@ object BridgeSessionManager {
                     connected = true,
                     hostName = paired.hostDeviceName,
                     sasCode = paired.sasCode,
+                    cameraFront = _state.value.cameraFront,
                     status = "Paired with ${paired.hostDeviceName} (SAS ${paired.sasCode})",
                 )
             }.onFailure { err ->
@@ -85,18 +97,94 @@ object BridgeSessionManager {
     }
 
     private fun disconnectInternal() {
+        stopWebcam()
+        stopMic()
         client?.close()
         client = null
+    }
+
+    fun startWebcam(context: Context, frontCamera: Boolean = _state.value.cameraFront) {
+        if (!_state.value.connected) {
+            _state.value = _state.value.copy(status = "Connect to PC before starting Webcam.")
+            return
+        }
+        stopWebcam()
+        val streamer = CameraStreamer(
+            context = context.applicationContext,
+            onEncodedFrame = { payload -> sendVideoFrame(payload) },
+            onError = { err ->
+                _state.value = _state.value.copy(webcamActive = false, status = err)
+            },
+        )
+        cameraStreamer = streamer
+        streamer.start(width = 640, height = 480, targetFps = 15, frontCamera = frontCamera)
+        _state.value = _state.value.copy(
+            webcamActive = true,
+            cameraFront = frontCamera,
+            status = "Webcam streaming (${if (frontCamera) "Front" else "Rear"} 640x480)",
+        )
+    }
+
+    fun stopWebcam() {
+        cameraStreamer?.stop()
+        cameraStreamer = null
+        if (_state.value.webcamActive) {
+            _state.value = _state.value.copy(webcamActive = false, status = "Webcam stopped")
+        }
+    }
+
+    fun startMic() {
+        if (!_state.value.connected) {
+            _state.value = _state.value.copy(status = "Connect to PC before starting Mic.")
+            return
+        }
+        stopMic()
+        val streamer = MicStreamer(
+            onEncodedAudio = { payload -> sendAudioFrame(payload) },
+            onError = { err ->
+                _state.value = _state.value.copy(micActive = false, status = err)
+            },
+        )
+        micStreamer = streamer
+        streamer.start(sampleRateHz = 48_000, frameMs = 20)
+        _state.value = _state.value.copy(micActive = true, status = "Microphone streaming (48 kHz PCM16)")
+    }
+
+    fun stopMic() {
+        micStreamer?.stop()
+        micStreamer = null
+        if (_state.value.micActive) {
+            _state.value = _state.value.copy(micActive = false, status = "Microphone stopped")
+        }
+    }
+
+    private fun sendVideoFrame(payload: ByteArray) {
+        val active = client ?: return
+        val seq = videoSeq.getAndIncrement().toUInt()
+        scope.launch {
+            runCatching { active.sendRawTcpFrame(Channel.VIDEO, 1, seq, payload) }
+        }
+    }
+
+    private fun sendAudioFrame(payload: ByteArray) {
+        val active = client ?: return
+        val seq = audioSeq.getAndIncrement().toUInt()
+        scope.launch {
+            runCatching { active.sendRawTcpFrame(Channel.AUDIO, 2, seq, payload) }
+        }
     }
 
     fun sendInput(packet: InputPacket) {
         val active = client ?: return
         val seq = inputSeq.getAndIncrement().toUInt()
         scope.launch {
-            runCatching {
-                active.sendInputUdp(Channel.INPUT, seq, packet)
-            }
+            runCatching { active.sendInputUdp(Channel.INPUT, seq, packet) }
         }
+    }
+
+    fun tapKey(vkCode: UInt) {
+        sendInput(InputPacket(kind = InputPacketKind.KEY_ACTION, buttons = 1, code = vkCode))
+        sendInput(InputPacket(kind = InputPacketKind.KEY_ACTION, buttons = 0, code = vkCode))
     }
 
     fun sendClipboard(text: String) {

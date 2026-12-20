@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod envelope;
 pub mod input;
+pub mod media;
 
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/deskbridge.v1.rs"));
@@ -15,3 +16,7 @@ pub use envelope::{
     ENVELOPE_VERSION,
 };
 pub use input::{InputPacket, InputPacketKind, INPUT_PACKET_LEN};
+pub use media::{
+    format_pairing_uri, AudioCodec, AudioFrameHeader, VideoCodec, VideoFrameHeader,
+    AUDIO_HEADER_LEN, VIDEO_HEADER_LEN,
+};

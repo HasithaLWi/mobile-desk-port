@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "DeskBridge",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "identifier": "dev.deskbridge.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -25,6 +25,10 @@
   },
   "bundle": {
     "active": false,
+    "publisher": "DeskBridge Contributors",
+    "copyright": "Copyright (c) 2026 DeskBridge Contributors (MIT License)",
+    "shortDescription": "Local-first Android and Windows bidirectional device bridge",
+    "longDescription": "Low-latency local-first bridge enabling touchpad, keyboard, clipboard, file transfer, notifications, webcam, microphone, and wgpu mirroring between Android and Windows.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

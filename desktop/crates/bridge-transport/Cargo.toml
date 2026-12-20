@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 bridge-protocol = { path = "../bridge-protocol" }
 bytes.workspace = true
+mdns-sd = "0.23"
 prost.workspace = true
 serde.workspace = true
 thiserror.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "deskbridge-tauri"
-version = "0.1.0"
+version = "0.1.4"
 edition = "2021"
 
 [lib]
@@ -15,6 +15,7 @@ bridge-daemon = { path = "../../crates/bridge-daemon" }
 bridge-mirror = { path = "../../crates/bridge-mirror", features = ["native-viewport"] }
 bridge-protocol = { path = "../../crates/bridge-protocol" }
 bridge-transport = { path = "../../crates/bridge-transport" }
+qrcode = "0.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tauri = { version = "2", features = [] }

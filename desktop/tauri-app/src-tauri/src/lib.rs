@@ -7,14 +7,16 @@ use std::{
 };
 
 use bridge_daemon::{BridgeDaemon, BridgeSnapshot, DaemonConfig};
-use bridge_mirror::{KeymapProfile, ViewportConfig};
-use bridge_protocol::pb::NotificationAction;
+use bridge_mirror::{new_live_video_slot, KeymapProfile, LiveVideoSlot, ViewportConfig};
+use bridge_protocol::{format_pairing_uri, pb::NotificationAction};
 use bridge_transport::adb::{AdbDevice, AdbManager};
+use qrcode::{render::svg, QrCode};
 use tauri::State;
 use tokio::sync::RwLock;
 
 struct AppState {
     daemon: Arc<RwLock<Arc<BridgeDaemon>>>,
+    video_slot: LiveVideoSlot,
     session_running: Arc<AtomicBool>,
 }
 
@@ -22,6 +24,32 @@ struct AppState {
 async fn get_bridge_snapshot(state: State<'_, AppState>) -> Result<BridgeSnapshot, String> {
     let daemon = state.daemon.read().await.clone();
     Ok(daemon.snapshot().await)
+}
+
+#[tauri::command]
+async fn get_pairing_qr_svg(
+    state: State<'_, AppState>,
+    ip_override: Option<String>,
+) -> Result<(String, String), String> {
+    let daemon = state.daemon.read().await.clone();
+    let snap = daemon.snapshot().await;
+    let ip = ip_override
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| snap.selected_ip.clone());
+    let uri = format_pairing_uri(
+        ip.trim(),
+        snap.control_port,
+        snap.udp_port,
+        &snap.pairing_token,
+        "Windows Desktop",
+    );
+    let code = QrCode::new(uri.as_bytes()).map_err(|e| format!("qr encode: {e}"))?;
+    let svg_markup = code
+        .render::<svg::Color>()
+        .min_dimensions(200, 200)
+        .quiet_zone(true)
+        .build();
+    Ok((uri, svg_markup))
 }
 
 #[tauri::command]
@@ -41,6 +69,7 @@ async fn start_daemon_session(
 
     let mut cfg = DaemonConfig::default();
     cfg.bind_ip = "0.0.0.0".into();
+    cfg.advertise_mdns = true;
     cfg.inject_input = inject_input;
     cfg.sync_clipboard = sync_clipboard;
     cfg.receive_dir = receive_dir
@@ -51,7 +80,7 @@ async fn start_daemon_session(
                 .map(|home| PathBuf::from(home).join("Downloads").join("DeskBridge"))
         });
 
-    let daemon = Arc::new(BridgeDaemon::new(cfg));
+    let daemon = Arc::new(BridgeDaemon::with_video_slot(cfg, state.video_slot.clone()));
     *state.daemon.write().await = daemon.clone();
     let running = state.session_running.clone();
 
@@ -62,7 +91,7 @@ async fn start_daemon_session(
         running.store(false, Ordering::SeqCst);
     });
 
-    Ok("DeskBridge listener started on TCP 47200 / UDP 47201.".into())
+    Ok("DeskBridge listener & mDNS started on TCP 47200 / UDP 47201.".into())
 }
 
 #[tauri::command]
@@ -108,6 +137,7 @@ async fn get_default_keymap() -> Result<KeymapProfile, String> {
 
 #[tauri::command]
 async fn launch_native_viewport(
+    state: State<'_, AppState>,
     virtual_display: bool,
     width: Option<u32>,
     height: Option<u32>,
@@ -124,13 +154,16 @@ async fn launch_native_viewport(
     if let Some(fps) = max_fps {
         cfg.max_fps = fps;
     }
+    let slot = state.video_slot.clone();
     let label = if virtual_display {
         "virtual display"
     } else {
-        "mirror"
+        "live video / mirror"
     };
     std::thread::spawn(move || {
-        if let Err(err) = bridge_mirror::viewport::native::run_native_viewport_window(cfg) {
+        if let Err(err) =
+            bridge_mirror::viewport::native::run_native_viewport_window(cfg, Some(slot))
+        {
             eprintln!("Native viewport error: {err}");
         }
     });
@@ -139,14 +172,20 @@ async fn launch_native_viewport(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let daemon = Arc::new(BridgeDaemon::new(DaemonConfig::default()));
+    let video_slot = new_live_video_slot();
+    let daemon = Arc::new(BridgeDaemon::with_video_slot(
+        DaemonConfig::default(),
+        video_slot.clone(),
+    ));
     tauri::Builder::default()
         .manage(AppState {
             daemon: Arc::new(RwLock::new(daemon)),
+            video_slot,
             session_running: Arc::new(AtomicBool::new(false)),
         })
         .invoke_handler(tauri::generate_handler![
             get_bridge_snapshot,
+            get_pairing_qr_svg,
             start_daemon_session,
             send_notification_action,
             list_adb_devices,

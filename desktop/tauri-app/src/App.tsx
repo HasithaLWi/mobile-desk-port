@@ -18,12 +18,17 @@ interface AdbDevice {
 }
 
 interface BridgeSnapshot {
+  version: string;
   listening: boolean;
+  host_ips: string[];
+  selected_ip: string;
+  pairing_uri: string;
   control_port: number;
   udp_port: number;
   pairing_token: string;
   inject_input: boolean;
   sync_clipboard: boolean;
+  mdns_active: boolean;
   connected_device: string | null;
   connection_kind: string | null;
   sas_code: string | null;
@@ -32,7 +37,10 @@ interface BridgeSnapshot {
   udp_packets_rejected: number;
   input_injection_errors: number;
   video_frames_received: number;
+  decoded_video_frames: number;
+  last_video_resolution: string | null;
   audio_frames_received: number;
+  audio_samples_buffered: number;
   clipboard_events_received: number;
   last_clipboard_preview: string | null;
   files_verified: number;
@@ -44,12 +52,17 @@ interface BridgeSnapshot {
 }
 
 const FALLBACK_SNAPSHOT: BridgeSnapshot = {
+  version: "0.1.4",
   listening: false,
+  host_ips: ["192.168.1.100"],
+  selected_ip: "192.168.1.100",
+  pairing_uri: "deskbridge://pair?ip=192.168.1.100&tcp=47200&udp=47201&token=842910&host=Windows%20Desktop",
   control_port: 47200,
   udp_port: 47201,
   pairing_token: "842910",
   inject_input: false,
   sync_clipboard: false,
+  mdns_active: false,
   connected_device: null,
   connection_kind: null,
   sas_code: null,
@@ -58,7 +71,10 @@ const FALLBACK_SNAPSHOT: BridgeSnapshot = {
   udp_packets_rejected: 0,
   input_injection_errors: 0,
   video_frames_received: 0,
+  decoded_video_frames: 0,
+  last_video_resolution: null,
   audio_frames_received: 0,
+  audio_samples_buffered: 0,
   clipboard_events_received: 0,
   last_clipboard_preview: null,
   files_verified: 0,
@@ -75,6 +91,9 @@ function isTauriRuntime(): boolean {
 
 export default function App() {
   const [snapshot, setSnapshot] = useState<BridgeSnapshot>(FALLBACK_SNAPSHOT);
+  const [selectedIp, setSelectedIp] = useState<string>("");
+  const [qrSvg, setQrSvg] = useState<string>("");
+  const [qrUri, setQrUri] = useState<string>(FALLBACK_SNAPSHOT.pairing_uri);
   const [injectInput, setInjectInput] = useState(true);
   const [syncClipboard, setSyncClipboard] = useState(true);
   const [virtualDisplay, setVirtualDisplay] = useState(false);
@@ -82,7 +101,7 @@ export default function App() {
   const [adbHostPort, setAdbHostPort] = useState("192.168.1.42:37099");
   const [adbPairCode, setAdbPairCode] = useState("");
   const [statusMessage, setStatusMessage] = useState<string>(
-    "Ready. Start listener for Plane 1, or connect ADB for Plane 2 mirroring & UHID gaming.",
+    "Ready. Scan QR code or pick this PC via mDNS auto-discovery on Android.",
   );
 
   async function refreshSnapshot() {
@@ -90,6 +109,20 @@ export default function App() {
     try {
       const next = await invoke<BridgeSnapshot>("get_bridge_snapshot");
       setSnapshot(next);
+      setSelectedIp((prev) => prev || next.selected_ip);
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function refreshQr(ipOverride?: string) {
+    if (!isTauriRuntime()) return;
+    try {
+      const [uri, svg] = await invoke<[string, string]>("get_pairing_qr_svg", {
+        ipOverride: ipOverride || selectedIp || null,
+      });
+      setQrUri(uri);
+      setQrSvg(svg);
     } catch (err) {
       setStatusMessage(String(err));
     }
@@ -101,6 +134,10 @@ export default function App() {
     const timer = window.setInterval(() => void refreshSnapshot(), 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    void refreshQr(selectedIp);
+  }, [selectedIp, snapshot.control_port, snapshot.udp_port, snapshot.pairing_token]);
 
   async function handleStartListener() {
     if (!isTauriRuntime()) {
@@ -115,8 +152,18 @@ export default function App() {
       });
       setStatusMessage(msg);
       await refreshSnapshot();
+      await refreshQr(selectedIp);
     } catch (err) {
       setStatusMessage(String(err));
+    }
+  }
+
+  async function handleCopyUri() {
+    try {
+      await navigator.clipboard.writeText(qrUri);
+      setStatusMessage("Pairing URI copied to clipboard.");
+    } catch {
+      setStatusMessage(qrUri);
     }
   }
 
@@ -128,8 +175,8 @@ export default function App() {
     try {
       const msg = await invoke<string>("launch_native_viewport", {
         virtualDisplay,
-        width: virtualDisplay ? 1280 : 540,
-        height: virtualDisplay ? 720 : 1170,
+        width: virtualDisplay ? 1280 : 640,
+        height: virtualDisplay ? 720 : 480,
         maxFps: 120,
       });
       setStatusMessage(msg);
@@ -190,41 +237,70 @@ export default function App() {
     }
   }
 
+  const qrDataUrl = qrSvg ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(qrSvg)}` : "";
+
   return (
     <main className="layout">
       <header className="topbar">
         <div className="brand">
-          <h1>DeskBridge Control Hub</h1>
+          <h1>
+            DeskBridge Control Hub
+            <span className="version-pill">v{snapshot.version || "0.1.4"}</span>
+          </h1>
           <p>Local-first Android ↔ Windows Bidirectional Device Bridge</p>
         </div>
-        <span className="badge">
+        <span className={`badge ${snapshot.connected_device ? "badge-ok" : ""}`}>
           {snapshot.connected_device
             ? `Connected: ${snapshot.connected_device}`
             : snapshot.listening
-              ? "Listening"
+              ? snapshot.mdns_active
+                ? "Listening + mDNS"
+                : "Listening"
               : "Idle"}
         </span>
       </header>
 
       <section className="grid">
         <article className="card">
-          <h2>Plane 1: Pairing & Session</h2>
-          <p className="meta">
-            Mutual ECDSA P-256 auth + directional AES-256-GCM UDP datagrams with replay guard.
-          </p>
-          <div className="kv">
-            <span>Control TCP / UDP</span>
-            <strong>
-              {snapshot.control_port} / {snapshot.udp_port}
-            </strong>
-          </div>
-          <div className="kv">
-            <span>Pairing Token</span>
-            <strong>{snapshot.pairing_token}</strong>
-          </div>
-          <div className="kv">
-            <span>SAS Code</span>
-            <strong>{snapshot.sas_code ?? "Pending"}</strong>
+          <h2>Easy Pair (QR + Auto-Discovery)</h2>
+          <div className="qr-wrap">
+            <div className="qr-box">
+              {qrDataUrl ? (
+                <img src={qrDataUrl} alt="DeskBridge pairing QR code" />
+              ) : (
+                <span className="meta">Run Tauri to render live QR</span>
+              )}
+            </div>
+            <div className="qr-info">
+              <label className="meta" htmlFor="ip-select">
+                LAN IP Address
+              </label>
+              <select
+                id="ip-select"
+                className="select"
+                value={selectedIp || snapshot.selected_ip}
+                onChange={(e) => setSelectedIp(e.target.value)}
+              >
+                {(snapshot.host_ips.length > 0 ? snapshot.host_ips : [snapshot.selected_ip]).map(
+                  (ip) => (
+                    <option key={ip} value={ip}>
+                      {ip}
+                    </option>
+                  ),
+                )}
+              </select>
+              <div className="kv">
+                <span>Token / SAS</span>
+                <strong>
+                  {snapshot.pairing_token} / {snapshot.sas_code ?? "Pending"}
+                </strong>
+              </div>
+              <div className="row">
+                <button className="btn btn-secondary btn-small" onClick={() => void handleCopyUri()}>
+                  Copy URI
+                </button>
+              </div>
+            </div>
           </div>
           <label className="toggle">
             <input
@@ -232,7 +308,7 @@ export default function App() {
               checked={injectInput}
               onChange={(e) => setInjectInput(e.target.checked)}
             />
-            Enable Win32 Touchpad/Keyboard Injection
+            Win32 Touchpad & Keyboard Injection
           </label>
           <label className="toggle">
             <input
@@ -240,17 +316,17 @@ export default function App() {
               checked={syncClipboard}
               onChange={(e) => setSyncClipboard(e.target.checked)}
             />
-            Enable Bidirectional Clipboard Sync
+            Bidirectional Clipboard Sync
           </label>
           <div className="row">
             <button className="btn" onClick={handleStartListener}>
-              {snapshot.listening ? "Listener Active" : "Start Listener"}
+              {snapshot.listening ? "Listener Active" : "Start Listener & mDNS"}
             </button>
           </div>
         </article>
 
         <article className="card">
-          <h2>Productivity Core (Phase 2)</h2>
+          <h2>Productivity & A/V Core (Phase 4)</h2>
           <div className="kv">
             <span>UDP Valid / Replay Rejected</span>
             <strong>
@@ -262,13 +338,22 @@ export default function App() {
             <strong>{snapshot.input_injection_errors}</strong>
           </div>
           <div className="kv">
-            <span>Clipboard Events</span>
-            <strong>{snapshot.clipboard_events_received}</strong>
+            <span>Clipboard / Files Verified</span>
+            <strong>
+              {snapshot.clipboard_events_received} / {snapshot.files_verified}
+            </strong>
           </div>
           <div className="kv">
-            <span>Files Verified / Bytes</span>
+            <span>Video Rx / Decoded</span>
             <strong>
-              {snapshot.files_verified} / {snapshot.file_bytes_received.toLocaleString()}
+              {snapshot.video_frames_received} / {snapshot.decoded_video_frames}
+              {snapshot.last_video_resolution ? ` (${snapshot.last_video_resolution})` : ""}
+            </strong>
+          </div>
+          <div className="kv">
+            <span>Audio Frames / Buffered</span>
+            <strong>
+              {snapshot.audio_frames_received} / {snapshot.audio_samples_buffered} smp
             </strong>
           </div>
           <p className="meta">
@@ -281,14 +366,15 @@ export default function App() {
         </article>
 
         <article className="card">
-          <h2>Plane 2: ADB, Virtual Display & wgpu</h2>
-          <p className="meta">
-            Uses `scrcpy-server` 3.x (UID 2000) for zero-prompt mirroring, desktop mode, and UHID
-            gaming input rendered directly on GPU.
-          </p>
+          <h2>Live Viewport, Webcam & ADB Mirror</h2>
+          <div className="note-box">
+            <strong>Live Camera vs Full Phone Screen:</strong> Start Webcam on Android to stream
+            live frames directly into the native wgpu viewport. Full Android screen mirroring (apps
+            &amp; games) requires Plane 2 ADB + <code>scrcpy-server.jar</code>.
+          </div>
           <div className="kv">
-            <span>Active Keymap</span>
-            <strong>{snapshot.active_keymap}</strong>
+            <span>Virtual Cam / Mic ABI</span>
+            <strong>DBV1 SharedMem / AudioJitter</strong>
           </div>
           <div className="kv">
             <span>ADB Devices Detected</span>
@@ -323,7 +409,7 @@ export default function App() {
               checked={virtualDisplay}
               onChange={(e) => setVirtualDisplay(e.target.checked)}
             />
-            Launch as Virtual Display (1280×720 Desktop Mode)
+            Launch Viewport as Virtual Display (1280×720)
           </label>
           <div className="row">
             <button className="btn" onClick={handleLaunchViewport}>
@@ -337,7 +423,8 @@ export default function App() {
         <h2>Android Notifications ({snapshot.notifications.length})</h2>
         {snapshot.notifications.length === 0 ? (
           <p className="meta">
-            No mirrored notifications yet. Enable Notification Access in the DeskBridge Android app.
+            No mirrored notifications yet. Enable Notification Access in the DeskBridge Android app
+            (note: install via <code>adb install</code> if Play Protect blocks sideloading).
           </p>
         ) : (
           <div className="notif-list">

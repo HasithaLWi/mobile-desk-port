@@ -1,0 +1,197 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading 'v' (e.g. 0.1.4)"
+        required: true
+        default: "0.1.4"
+        type: string
+      prerelease:
+        description: "Mark release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      release_notes:
+        description: "Optional extra highlights for the release description"
+        required: false
+        default: "Phase 4: Easy QR & mDNS pairing, Android 15 edge-to-edge safe insets, landscape & customizable fullscreen mode, Camera2 webcam + Mic PCM16 streaming, real launcher icons, and release signing."
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build Android APK (v${{ inputs.version }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            android/**/*.gradle*
+            android/gradle/libs.versions.toml
+            android/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK 35 components
+        shell: bash
+        run: |
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          set -o pipefail
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Decode optional release keystore from secrets
+        id: keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/deskbridge-release.jks"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/deskbridge-release.jks" >> "$GITHUB_ENV"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::ANDROID_KEYSTORE_BASE64 secret not set; APK will use debug signing."
+          fi
+
+      - name: Ensure gradlew is executable
+        run: chmod +x android/gradlew
+
+      - name: Build Android release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: ./android/gradlew -p android :core-protocol:test :app:assembleRelease --no-daemon --stacktrace
+
+      - name: Stage versioned APK
+        shell: bash
+        run: |
+          mkdir -p dist-release
+          cp android/app/build/outputs/apk/release/app-release.apk "dist-release/DeskBridge-Android-v${{ inputs.version }}.apk"
+
+      - name: Upload Android release artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-android
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Desktop (v${{ inputs.version }})
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: desktop/tauri-app/package-lock.json
+
+      - name: Ensure Rust MSVC toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            desktop/tauri-app/src-tauri -> desktop/tauri-app/src-tauri/target
+
+      - name: Install frontend dependencies
+        working-directory: desktop/tauri-app
+        run: npm ci
+
+      - name: Build Tauri v2 desktop binary (no bundle)
+        working-directory: desktop/tauri-app
+        run: npm run tauri -- build --no-bundle
+
+      - name: Stage versioned Windows executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item "desktop/tauri-app/src-tauri/target/release/deskbridge-tauri.exe" "dist-release/DeskBridge-Windows-v${{ inputs.version }}.exe"
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-windows
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release v${{ inputs.version }}
+    needs: [build-android, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: release-android
+          path: release-assets
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: release-windows
+          path: release-assets
+
+      - name: Generate SHA-256 checksums and release notes
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat <<EOF > ../RELEASE_BODY.md
+          ## DeskBridge v${{ inputs.version }}
+
+          ${{ inputs.release_notes }}
+
+          ### Artifacts
+          - \`DeskBridge-Windows-v${{ inputs.version }}.exe\` — Windows Desktop Control Hub + native wgpu viewport
+          - \`DeskBridge-Android-v${{ inputs.version }}.apk\` — Android Companion App (API 26+)
+          - \`SHA256SUMS.txt\` — Integrity verification hashes
+
+          ### Android Install Note (Google Play Protect)
+          Because this app declares \`NotificationListenerService\` for notification mirroring, sideloading via a file manager on Android 14–16 may trigger **Play Protect Enhanced Fraud Protection**. Recommended install methods:
+          1. \`adb install DeskBridge-Android-v${{ inputs.version }}.apk\` (bypasses browser/file-manager fraud check)
+          2. Configure repository secrets (\`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, \`ANDROID_KEY_PASSWORD\`) for consistent release signing.
+
+          ### Checksums
+          \`\`\`
+          $(cat SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ inputs.version }}
+          name: DeskBridge v${{ inputs.version }}
+          body_path: RELEASE_BODY.md
+          generate_release_notes: true
+          prerelease: ${{ inputs.prerelease }}
+          files: release-assets/*

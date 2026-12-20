@@ -97,4 +97,23 @@ class ProtocolTests {
         assertEquals(1, disc.discoverPeers().size)
         assertEquals("_deskbridge._tcp.local.", MDNS_SERVICE_TYPE)
     }
+
+    @Test
+    fun `media headers and qr pairing uri match Rust format`() {
+        val vh = VideoFrameHeader(VideoCodec.JPEG, 1, 640, 480, 123_456L)
+        assertEquals(vh, VideoFrameHeader.decode(vh.encode()))
+
+        val ah = AudioFrameHeader(AudioCodec.PCM16_LE, 1, 48_000, 654_321L)
+        assertEquals(ah, AudioFrameHeader.decode(ah.encode()))
+
+        val parsed = parsePairingUri(
+            "deskbridge://pair?ip=192.168.8.100&tcp=47200&udp=47201&token=842910&host=My%20PC",
+        )
+        assertEquals("192.168.8.100", parsed?.hostIp)
+        assertEquals(47200, parsed?.tcpPort)
+        assertEquals(47201, parsed?.udpPort)
+        assertEquals("842910", parsed?.token)
+        assertEquals("My PC", parsed?.hostName)
+        assertEquals(null, parsePairingUri("https://example.com"))
+    }
 }

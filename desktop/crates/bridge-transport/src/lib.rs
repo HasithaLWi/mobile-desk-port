@@ -1,5 +1,6 @@
 pub mod adb;
 pub mod discovery;
+pub mod mdns;
 
 use std::net::SocketAddr;
 

@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use bridge_protocol::InputPacket;
 use thiserror::Error;
 
+pub mod av;
+
 #[cfg(target_os = "windows")]
 pub mod win32;
 

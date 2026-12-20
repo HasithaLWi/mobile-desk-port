@@ -7,29 +7,36 @@ use std::{
     time::Duration,
 };
 
-use bridge_mirror::KeymapProfile;
+use bridge_mirror::{decode_video_payload_to_nv12, new_live_video_slot, KeymapProfile, LiveVideoSlot};
 use bridge_protocol::{
+    format_pairing_uri,
     pb::{
         control_command::Payload as CmdPayload, control_envelope::Body, ClipboardSync,
         ControlCommand, FileTransferAck, FileTransferComplete, NotificationAction,
     },
-    Channel, DeviceIdentity, Frame, InputPacket,
+    AudioCodec, AudioFrameHeader, Channel, DeviceIdentity, Frame, InputPacket, AUDIO_HEADER_LEN,
 };
 use bridge_transport::{
     accept_pairing, bind_control_listener, bind_udp_channel, decode_control, encode_control,
+    mdns::{list_local_ipv4s, MdnsAdvertiser},
     read_frame, write_frame, ConnectionKind, DEFAULT_CONTROL_PORT, DEFAULT_UDP_PORT, UDP_AAD,
 };
-use bridge_win_native::{default_clipboard_port, default_input_injector};
+use bridge_win_native::{
+    av::{AudioJitterBuffer, SharedVideoPublisher},
+    default_clipboard_port, default_input_injector,
+};
 use bytes::BytesMut;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, RwLock};
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_NOTIFICATIONS: usize = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
     pub bind_ip: String,
+    pub advertise_mdns: bool,
     pub host_device_id: String,
     pub host_name: String,
     pub control_port: u16,
@@ -45,6 +52,7 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             bind_ip: "127.0.0.1".into(),
+            advertise_mdns: false,
             host_device_id: "win-deskbridge-host".into(),
             host_name: "Windows Desktop".into(),
             control_port: DEFAULT_CONTROL_PORT,
@@ -70,12 +78,17 @@ pub struct NotificationEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BridgeSnapshot {
+    pub version: String,
     pub listening: bool,
+    pub host_ips: Vec<String>,
+    pub selected_ip: String,
+    pub pairing_uri: String,
     pub control_port: u16,
     pub udp_port: u16,
     pub pairing_token: String,
     pub inject_input: bool,
     pub sync_clipboard: bool,
+    pub mdns_active: bool,
     pub connected_device: Option<String>,
     pub connection_kind: Option<ConnectionKind>,
     pub sas_code: Option<String>,
@@ -84,7 +97,10 @@ pub struct BridgeSnapshot {
     pub udp_packets_rejected: u64,
     pub input_injection_errors: u64,
     pub video_frames_received: u64,
+    pub decoded_video_frames: u64,
+    pub last_video_resolution: Option<String>,
     pub audio_frames_received: u64,
+    pub audio_samples_buffered: usize,
     pub clipboard_events_received: u64,
     pub last_clipboard_preview: Option<String>,
     pub files_verified: u64,
@@ -196,16 +212,37 @@ pub struct BridgeDaemon {
     identity: Arc<DeviceIdentity>,
     snapshot: Arc<RwLock<BridgeSnapshot>>,
     keymap: Arc<RwLock<KeymapProfile>>,
+    video_slot: LiveVideoSlot,
     action_tx: mpsc::UnboundedSender<NotificationAction>,
     action_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<NotificationAction>>>,
 }
 
 impl BridgeDaemon {
     pub fn new(config: DaemonConfig) -> Self {
+        Self::with_video_slot(config, new_live_video_slot())
+    }
+
+    pub fn with_video_slot(config: DaemonConfig, video_slot: LiveVideoSlot) -> Self {
         let keymap = KeymapProfile::default();
         let (action_tx, action_rx) = mpsc::unbounded_channel();
+        let host_ips = list_local_ipv4s();
+        let selected_ip = host_ips
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "127.0.0.1".into());
+        let pairing_uri = format_pairing_uri(
+            &selected_ip,
+            config.control_port,
+            config.udp_port,
+            &config.pairing_token,
+            &config.host_name,
+        );
         let snapshot = BridgeSnapshot {
+            version: APP_VERSION.to_string(),
             listening: false,
+            host_ips,
+            selected_ip,
+            pairing_uri,
             control_port: config.control_port,
             udp_port: config.udp_port,
             pairing_token: config.pairing_token.clone(),
@@ -219,9 +256,14 @@ impl BridgeDaemon {
             identity: Arc::new(DeviceIdentity::generate()),
             snapshot: Arc::new(RwLock::new(snapshot)),
             keymap: Arc::new(RwLock::new(keymap)),
+            video_slot,
             action_tx,
             action_rx: tokio::sync::Mutex::new(Some(action_rx)),
         }
+    }
+
+    pub fn video_slot(&self) -> LiveVideoSlot {
+        self.video_slot.clone()
     }
 
     pub async fn snapshot(&self) -> BridgeSnapshot {
@@ -252,11 +294,38 @@ impl BridgeDaemon {
         let udp_socket = bind_udp_channel(udp_addr).await?;
         let bound_control_port = listener.local_addr()?.port();
         let bound_udp_port = udp_socket.local_addr()?.port();
+
+        let selected_ip = {
+            let snap = self.snapshot.read().await;
+            snap.selected_ip.clone()
+        };
+        let mdns_guard = if self.config.advertise_mdns {
+            MdnsAdvertiser::start(
+                &self.config.host_device_id,
+                &self.config.host_name,
+                bound_control_port,
+                bound_udp_port,
+                &selected_ip,
+                APP_VERSION,
+            )
+            .ok()
+        } else {
+            None
+        };
+
         {
             let mut snap = self.snapshot.write().await;
             snap.listening = true;
+            snap.mdns_active = mdns_guard.is_some();
             snap.control_port = bound_control_port;
             snap.udp_port = bound_udp_port;
+            snap.pairing_uri = format_pairing_uri(
+                &snap.selected_ip,
+                bound_control_port,
+                bound_udp_port,
+                &self.config.pairing_token,
+                &self.config.host_name,
+            );
         }
 
         if self.config.print_ready {
@@ -264,6 +333,7 @@ impl BridgeDaemon {
                 "control_port": bound_control_port,
                 "udp_port": bound_udp_port,
                 "pairing_token": self.config.pairing_token,
+                "version": APP_VERSION,
             });
             println!("READY {ready}");
             let _ = std::io::Write::flush(&mut std::io::stdout());
@@ -288,6 +358,8 @@ impl BridgeDaemon {
 
         let mut injector = default_input_injector(self.config.inject_input);
         let clipboard = default_clipboard_port(self.config.sync_clipboard);
+        let mut video_shm = SharedVideoPublisher::open_default();
+        let mut audio_jitter = AudioJitterBuffer::new(48_000, 1, 60);
         let mut last_clip_seq = clipboard.sequence_number();
         let mut last_written_clip: Option<String> = None;
         let mut clip_tick = tokio::time::interval(Duration::from_millis(400));
@@ -297,6 +369,7 @@ impl BridgeDaemon {
         let mut udp_buf = [0u8; 4096];
         let mut seq = 10u32;
         let mut clip_out_seq = 1u64;
+        let mut video_seq = 0u64;
         let mut active_transfer: Option<ActiveFileTransfer> = None;
 
         loop {
@@ -418,10 +491,35 @@ impl BridgeDaemon {
                             }
                         }
                         Channel::Video => {
-                            self.snapshot.write().await.video_frames_received += 1;
+                            let mut snap = self.snapshot.write().await;
+                            snap.video_frames_received += 1;
+                            if let Ok(Some((hdr, nv12))) = decode_video_payload_to_nv12(&frame.payload) {
+                                video_seq += 1;
+                                let _ = video_shm.publish_nv12(
+                                    nv12.width,
+                                    nv12.height,
+                                    &nv12.y_plane,
+                                    &nv12.uv_plane,
+                                    hdr.pts_us,
+                                );
+                                snap.decoded_video_frames += 1;
+                                snap.last_video_resolution = Some(format!("{}x{}", nv12.width, nv12.height));
+                                if let Ok(mut guard) = self.video_slot.lock() {
+                                    *guard = Some((video_seq, nv12));
+                                }
+                            }
                         }
                         Channel::Audio => {
-                            self.snapshot.write().await.audio_frames_received += 1;
+                            let mut snap = self.snapshot.write().await;
+                            snap.audio_frames_received += 1;
+                            if frame.payload.len() > AUDIO_HEADER_LEN {
+                                if let Ok(hdr) = AudioFrameHeader::decode(&frame.payload) {
+                                    if hdr.codec == AudioCodec::Pcm16Le {
+                                        audio_jitter.push_pcm16_le(&frame.payload[AUDIO_HEADER_LEN..]);
+                                        snap.audio_samples_buffered = audio_jitter.buffered_samples();
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -490,6 +588,7 @@ impl BridgeDaemon {
             }
         }
 
+        drop(mdns_guard);
         Ok(self.snapshot().await)
     }
 }
@@ -503,8 +602,10 @@ mod tests {
     async fn daemon_initializes_snapshot_and_keymap() {
         let daemon = BridgeDaemon::new(DaemonConfig::default());
         let snap = daemon.snapshot().await;
+        assert_eq!(snap.version, "0.1.4");
         assert_eq!(snap.control_port, DEFAULT_CONTROL_PORT);
         assert_eq!(snap.active_keymap, "Default Touch + Keyboard");
+        assert!(snap.pairing_uri.starts_with("deskbridge://pair?"));
     }
 
     #[test]
@@ -518,11 +619,8 @@ mod tests {
 
     #[test]
     fn disk_file_transfer_writes_and_verifies_sha256() {
-        let dir = std::env::temp_dir().join(format!(
-            "deskbridge-test-{}",
-            std::process::id()
-        ));
-        let payload = b"phase-2-disk-transfer-check".to_vec();
+        let dir = std::env::temp_dir().join(format!("deskbridge-test-{}", std::process::id()));
+        let payload = b"phase-4-disk-transfer-check".to_vec();
         let digest = sha256_digest(&payload).to_vec();
 
         let mut transfer = ActiveFileTransfer::new(

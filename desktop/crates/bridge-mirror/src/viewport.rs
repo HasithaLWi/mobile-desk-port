@@ -14,7 +14,7 @@ pub struct ViewportConfig {
 impl Default for ViewportConfig {
     fn default() -> Self {
         Self {
-            title: "DeskBridge Native Viewport (wgpu)".into(),
+            title: "DeskBridge Native Viewport (wgpu) v0.1.4".into(),
             width: 540,
             height: 1170,
             max_fps: 120,
@@ -33,8 +33,7 @@ pub struct Nv12Frame {
 }
 
 impl Nv12Frame {
-    /// Generates a deterministic color-gradient NV12 test frame so the GPU shader pipeline
-    /// can be verified before connecting a live H.264/HEVC decoder.
+    /// Generates a deterministic color-gradient NV12 test frame displayed before live frames arrive.
     pub fn test_pattern(width: u32, height: u32) -> Self {
         let w = width.max(2) & !1;
         let h = height.max(2) & !1;
@@ -70,11 +69,12 @@ pub mod native {
     use std::sync::Arc;
 
     use super::{Nv12Frame, ViewportConfig, NV12_SHADER_WGSL};
+    use crate::decoder::LiveVideoSlot;
     use winit::{
         application::ApplicationHandler,
         dpi::LogicalSize,
         event::WindowEvent,
-        event_loop::{ActiveEventLoop, EventLoop},
+        event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
         window::{Window, WindowAttributes, WindowId},
     };
 
@@ -84,6 +84,7 @@ pub mod native {
         queue: wgpu::Queue,
         config: wgpu::SurfaceConfiguration,
         pipeline: wgpu::RenderPipeline,
+        sampler: wgpu::Sampler,
         bind_group: wgpu::BindGroup,
         tex_y: wgpu::Texture,
         tex_uv: wgpu::Texture,
@@ -92,6 +93,69 @@ pub mod native {
     }
 
     impl Nv12Renderer {
+        fn create_nv12_resources(
+            device: &wgpu::Device,
+            pipeline: &wgpu::RenderPipeline,
+            sampler: &wgpu::Sampler,
+            width: u32,
+            height: u32,
+        ) -> (wgpu::Texture, wgpu::Texture, wgpu::BindGroup) {
+            let tex_y = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("nv12_y"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let tex_uv = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("nv12_uv"),
+                size: wgpu::Extent3d {
+                    width: width / 2,
+                    height: height / 2,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let bind_group_layout = pipeline.get_bind_group_layout(0);
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("nv12_bind_group"),
+                layout: &bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &tex_y.create_view(&wgpu::TextureViewDescriptor::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            &tex_uv.create_view(&wgpu::TextureViewDescriptor::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            });
+            (tex_y, tex_uv, bind_group)
+        }
+
         fn new(window: Arc<Window>, initial_frame: &Nv12Frame) -> Result<Self, String> {
             let size = window.inner_size();
             let win_w = size.width.max(1);
@@ -122,37 +186,6 @@ pub mod native {
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("nv12_to_rgb"),
                 source: wgpu::ShaderSource::Wgsl(NV12_SHADER_WGSL.into()),
-            });
-
-            let tex_y = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("nv12_y"),
-                size: wgpu::Extent3d {
-                    width: initial_frame.width,
-                    height: initial_frame.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            });
-            let tex_uv = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("nv12_uv"),
-                size: wgpu::Extent3d {
-                    width: initial_frame.width / 2,
-                    height: initial_frame.height / 2,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
             });
 
             let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -188,36 +221,21 @@ pub mod native {
                 cache: None,
             });
 
-            let bind_group_layout = pipeline.get_bind_group_layout(0);
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nv12_bind_group"),
-                layout: &bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(
-                            &tex_y.create_view(&wgpu::TextureViewDescriptor::default()),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(
-                            &tex_uv.create_view(&wgpu::TextureViewDescriptor::default()),
-                        ),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            });
+            let (tex_y, tex_uv, bind_group) = Self::create_nv12_resources(
+                &device,
+                &pipeline,
+                &sampler,
+                initial_frame.width,
+                initial_frame.height,
+            );
 
-            let renderer = Self {
+            let mut renderer = Self {
                 surface,
                 device,
                 queue,
                 config,
                 pipeline,
+                sampler,
                 bind_group,
                 tex_y,
                 tex_uv,
@@ -228,9 +246,23 @@ pub mod native {
             Ok(renderer)
         }
 
-        fn upload_frame(&self, frame: &Nv12Frame) {
-            if frame.width != self.frame_w || frame.height != self.frame_h {
+        fn upload_frame(&mut self, frame: &Nv12Frame) {
+            if frame.width == 0 || frame.height == 0 {
                 return;
+            }
+            if frame.width != self.frame_w || frame.height != self.frame_h {
+                let (ty, tuv, bg) = Self::create_nv12_resources(
+                    &self.device,
+                    &self.pipeline,
+                    &self.sampler,
+                    frame.width,
+                    frame.height,
+                );
+                self.tex_y = ty;
+                self.tex_uv = tuv;
+                self.bind_group = bg;
+                self.frame_w = frame.width;
+                self.frame_h = frame.height;
             }
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -326,12 +358,15 @@ pub mod native {
 
     struct ViewportApp {
         config: ViewportConfig,
+        video_slot: Option<LiveVideoSlot>,
+        last_seq: u64,
         window: Option<Arc<Window>>,
         renderer: Option<Nv12Renderer>,
     }
 
     impl ApplicationHandler for ViewportApp {
         fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            event_loop.set_control_flow(ControlFlow::Poll);
             if self.window.is_none() {
                 let attrs = WindowAttributes::default()
                     .with_title(self.config.title.clone())
@@ -345,6 +380,24 @@ pub mod native {
                     }
                     arc.request_redraw();
                     self.window = Some(arc);
+                }
+            }
+        }
+
+        fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+            if let (Some(slot), Some(renderer)) = (&self.video_slot, &mut self.renderer) {
+                let maybe_next = slot
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().cloned());
+                if let Some((seq, frame)) = maybe_next {
+                    if seq != self.last_seq {
+                        self.last_seq = seq;
+                        renderer.upload_frame(&frame);
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                    }
                 }
             }
         }
@@ -373,7 +426,10 @@ pub mod native {
     }
 
     /// Launches the dedicated low-latency native viewport window outside WebView2.
-    pub fn run_native_viewport_window(config: ViewportConfig) -> Result<(), String> {
+    pub fn run_native_viewport_window(
+        config: ViewportConfig,
+        video_slot: Option<LiveVideoSlot>,
+    ) -> Result<(), String> {
         let mut builder = EventLoop::builder();
         #[cfg(target_os = "windows")]
         {
@@ -383,6 +439,8 @@ pub mod native {
         let event_loop = builder.build().map_err(|e| e.to_string())?;
         let mut app = ViewportApp {
             config,
+            video_slot,
+            last_seq: 0,
             window: None,
             renderer: None,
         };
