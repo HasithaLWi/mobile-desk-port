@@ -134,12 +134,12 @@ fn rgba_scale_to_i420(
             let r = rgba[i] as i32;
             let g = rgba[i + 1] as i32;
             let b = rgba[i + 2] as i32;
-            // Fast integer BT.601 limited-range conversion.
-            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            // Exact integer BT.709 limited-range conversion (matches shader & Android MediaCodec).
+            let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
             y_out[y_row + dx] = y.clamp(16, 235) as u8;
             if (dy & 1 == 0) && (dx & 1 == 0) {
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+                let u = ((-25 * r - 87 * g + 112 * b + 128) >> 8) + 128;
+                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
                 let uv_idx = (dy / 2) * uv_w + (dx / 2);
                 u_out[uv_idx] = u.clamp(16, 240) as u8;
                 v_out[uv_idx] = v.clamp(16, 240) as u8;

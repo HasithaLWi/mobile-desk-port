@@ -175,6 +175,9 @@ class ScreenShareService : Service() {
             setInteger(MediaFormat.KEY_FRAME_RATE, quality.targetFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+            runCatching { setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709) }
+            runCatching { setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED) }
+            runCatching { setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO) }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 runCatching { setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) }
             }
@@ -194,6 +197,9 @@ class ScreenShareService : Service() {
                 setInteger(MediaFormat.KEY_FRAME_RATE, quality.targetFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                runCatching { setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709) }
+                runCatching { setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED) }
+                runCatching { setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO) }
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                 setInteger(MediaFormat.KEY_LEVEL, level)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

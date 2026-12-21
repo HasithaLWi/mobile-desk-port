@@ -99,7 +99,9 @@ object BridgeSessionManager {
     @Volatile
     private var videoAwaitingKeyframe = false
     private var audioQueue = CoroutineChannel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    private var udpQueue = CoroutineChannel<Pair<Channel, InputPacket>>(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val udpQueueLock = Any()
+    private val udpPending = ArrayDeque<Pair<Channel, InputPacket>>()
+    private var udpSignal = CoroutineChannel<Unit>(capacity = CoroutineChannel.CONFLATED)
 
     @Volatile
     private var pendingFileAck: CompletableDeferred<FileTransferAck>? = null
@@ -274,7 +276,8 @@ object BridgeSessionManager {
         videoQueue = CoroutineChannel(capacity = 32, onBufferOverflow = BufferOverflow.SUSPEND)
         videoAwaitingKeyframe = false
         audioQueue = CoroutineChannel(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-        udpQueue = CoroutineChannel(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        synchronized(udpQueueLock) { udpPending.clear() }
+        udpSignal = CoroutineChannel(capacity = CoroutineChannel.CONFLATED)
 
         videoSenderJob = scope.launch {
             for (payload in videoQueue) {
@@ -305,14 +308,17 @@ object BridgeSessionManager {
         }
 
         udpSenderJob = scope.launch {
-            for ((channel, pkt) in udpQueue) {
-                if (client !== active) break
-                val seq = if (channel == Channel.SENSORS) {
-                    sensorSeq.getAndIncrement().toUInt()
-                } else {
-                    inputSeq.getAndIncrement().toUInt()
+            for (@Suppress("UNUSED_VARIABLE") signal in udpSignal) {
+                while (client === active) {
+                    val next = synchronized(udpQueueLock) { udpPending.removeFirstOrNull() } ?: break
+                    val (channel, pkt) = next
+                    val seq = if (channel == Channel.SENSORS) {
+                        sensorSeq.getAndIncrement().toUInt()
+                    } else {
+                        inputSeq.getAndIncrement().toUInt()
+                    }
+                    runCatching { active.sendInputUdp(channel, seq, pkt) }
                 }
-                runCatching { active.sendInputUdp(channel, seq, pkt) }
             }
         }
 
@@ -619,14 +625,87 @@ object BridgeSessionManager {
         audioQueue.trySend(payload)
     }
 
+    private fun enqueueUdp(channel: Channel, packet: InputPacket) {
+        synchronized(udpQueueLock) {
+            val isMoveRel = packet.kind == InputPacketKind.MOUSE_MOVE_RELATIVE
+            val isMoveAbs = packet.kind == InputPacketKind.MOUSE_MOVE_ABSOLUTE
+            val isScroll = packet.kind == InputPacketKind.MOUSE_SCROLL
+            val isSensor = packet.kind == InputPacketKind.SENSOR_SAMPLE
+            val isTouchMove = packet.kind == InputPacketKind.TOUCH_CONTACT && packet.buttons == 2
+
+            val tail = udpPending.lastOrNull()
+            if (isMoveRel && tail != null && tail.first == channel &&
+                tail.second.kind == InputPacketKind.MOUSE_MOVE_RELATIVE &&
+                tail.second.buttons == packet.buttons
+            ) {
+                udpPending[udpPending.lastIndex] = channel to tail.second.copy(
+                    x = tail.second.x + packet.x,
+                    y = tail.second.y + packet.y,
+                )
+            } else if (isMoveAbs && tail != null && tail.first == channel &&
+                tail.second.kind == InputPacketKind.MOUSE_MOVE_ABSOLUTE &&
+                tail.second.buttons == packet.buttons
+            ) {
+                udpPending[udpPending.lastIndex] = channel to packet
+            } else if (isScroll && tail != null && tail.first == channel &&
+                tail.second.kind == InputPacketKind.MOUSE_SCROLL
+            ) {
+                udpPending[udpPending.lastIndex] = channel to tail.second.copy(
+                    x = tail.second.x + packet.x,
+                    y = tail.second.y + packet.y,
+                )
+            } else if (isSensor && tail != null && tail.first == channel &&
+                tail.second.kind == InputPacketKind.SENSOR_SAMPLE
+            ) {
+                udpPending[udpPending.lastIndex] = channel to packet
+            } else if (isTouchMove) {
+                var replaced = false
+                for (i in udpPending.lastIndex downTo maxOf(0, udpPending.size - 8)) {
+                    val item = udpPending[i]
+                    if (item.first == channel &&
+                        item.second.kind == InputPacketKind.TOUCH_CONTACT &&
+                        item.second.pointerId == packet.pointerId &&
+                        item.second.buttons == 2
+                    ) {
+                        udpPending[i] = channel to packet
+                        replaced = true
+                        break
+                    }
+                }
+                if (!replaced) {
+                    if (udpPending.size >= 256) dropOldestCoalescableLocked()
+                    udpPending.addLast(channel to packet)
+                }
+            } else {
+                // Discrete events (buttons, keys, touch down/up) are never evicted by moves.
+                if (udpPending.size >= 256) dropOldestCoalescableLocked()
+                udpPending.addLast(channel to packet)
+            }
+        }
+        udpSignal.trySend(Unit)
+    }
+
+    private fun dropOldestCoalescableLocked() {
+        val idx = udpPending.indexOfFirst { (_, pkt) ->
+            pkt.kind == InputPacketKind.MOUSE_MOVE_RELATIVE ||
+                pkt.kind == InputPacketKind.MOUSE_MOVE_ABSOLUTE ||
+                pkt.kind == InputPacketKind.MOUSE_SCROLL ||
+                pkt.kind == InputPacketKind.SENSOR_SAMPLE ||
+                (pkt.kind == InputPacketKind.TOUCH_CONTACT && pkt.buttons == 2)
+        }
+        if (idx >= 0) {
+            udpPending.removeAt(idx)
+        }
+    }
+
     private fun sendSensorSample(packet: InputPacket) {
         if (client == null) return
-        udpQueue.trySend(Channel.SENSORS to packet)
+        enqueueUdp(Channel.SENSORS, packet)
     }
 
     fun sendInput(packet: InputPacket) {
         if (client == null) return
-        udpQueue.trySend(Channel.INPUT to packet)
+        enqueueUdp(Channel.INPUT, packet)
     }
 
     fun tapKey(vkCode: UInt) {

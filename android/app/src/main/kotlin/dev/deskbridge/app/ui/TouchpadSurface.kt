@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -23,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.deskbridge.protocol.InputPacket
 import dev.deskbridge.protocol.InputPacketKind
@@ -32,8 +34,10 @@ fun TouchpadSurface(
     modifier: Modifier = Modifier,
     onInputPacket: (InputPacket) -> Unit,
 ) {
+    val context = LocalContext.current
     val cs = MaterialTheme.colorScheme
     var dragging by remember { mutableStateOf(false) }
+    var dragLockEnabled by remember { mutableStateOf(FullscreenPrefs.load(context).dragLock) }
 
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Box(
@@ -50,13 +54,18 @@ fun TouchpadSurface(
                 .touchpadGestures(
                     onInputPacket = onInputPacket,
                     onDraggingChanged = { dragging = it },
+                    dragLockEnabled = dragLockEnabled,
                 )
                 .padding(16.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = if (dragging) {
-                    "Dragging — lift finger to drop"
+                    if (dragLockEnabled) {
+                        "Drag locked — tap once to drop"
+                    } else {
+                        "Dragging — lift finger to drop"
+                    }
                 } else {
                     "1-finger: Move • Tap: Left Click • Double-tap & drag: Hold\n2-finger drag: Scroll • 2-finger tap: Right Click"
                 },
@@ -68,6 +77,7 @@ fun TouchpadSurface(
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Button(
                 modifier = Modifier.weight(1f),
@@ -87,6 +97,16 @@ fun TouchpadSurface(
             ) {
                 Text("Right Click")
             }
+            FilterChip(
+                selected = dragLockEnabled,
+                onClick = {
+                    val next = !dragLockEnabled
+                    dragLockEnabled = next
+                    val current = FullscreenPrefs.load(context)
+                    FullscreenPrefs.save(context, current.copy(dragLock = next))
+                },
+                label = { Text("Drag Lock") },
+            )
         }
 
         Row(

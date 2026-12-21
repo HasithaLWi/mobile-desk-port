@@ -22,8 +22,8 @@ android {
         applicationId = "dev.deskbridge.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.4.0"
+        versionCode = 9
+        versionName = "0.4.3"
         resValue("string", "app_name", "MobiDock")
     }
 

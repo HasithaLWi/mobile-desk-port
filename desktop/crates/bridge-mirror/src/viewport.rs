@@ -382,6 +382,16 @@ pub mod native {
             let mut config = surface
                 .get_default_config(&adapter, win_w, win_h)
                 .ok_or_else(|| "surface unsupported by adapter".to_string())?;
+            // Prefer a non-sRGB 8-bit swapchain format so gamma-encoded video RGB isn't double-encoded.
+            let caps = surface.get_capabilities(&adapter);
+            if let Some(non_srgb) = caps.formats.iter().copied().find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                )
+            }) {
+                config.format = non_srgb;
+            }
             config.present_mode = wgpu::PresentMode::AutoVsync;
             surface.configure(&device, &config);
 
@@ -397,6 +407,14 @@ pub mod native {
                 ..Default::default()
             });
 
+            let frag_entry = if matches!(
+                config.format,
+                wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+            ) {
+                "fs_main_linear"
+            } else {
+                "fs_main"
+            };
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("nv12_pipeline"),
                 layout: None,
@@ -408,7 +426,7 @@ pub mod native {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(frag_entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: config.format,
                         blend: Some(wgpu::BlendState::REPLACE),

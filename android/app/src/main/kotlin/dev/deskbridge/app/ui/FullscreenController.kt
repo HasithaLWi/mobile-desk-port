@@ -1,8 +1,15 @@
 package dev.deskbridge.app.ui
 
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,12 +18,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,22 +38,34 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.deskbridge.app.media.DesktopScaleMode
 import dev.deskbridge.app.media.DesktopStreamView
+import dev.deskbridge.app.media.DesktopZoomState
+import dev.deskbridge.app.media.PcScreenInputMode
 import dev.deskbridge.protocol.InputPacket
 import dev.deskbridge.protocol.InputPacketKind
+import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 enum class FullscreenPreset(val label: String, val shortLabel: String) {
     FULL_TOUCHPAD("Full Touchpad", "Pad"),
@@ -65,6 +87,9 @@ data class FullscreenLayoutConfig(
     val showArrowPad: Boolean = true,
     val showMediaControls: Boolean = false,
     val lockLandscape: Boolean = false,
+    val dragLock: Boolean = false,
+    val pcInputMode: PcScreenInputMode = PcScreenInputMode.TOUCH,
+    val pcScaleMode: DesktopScaleMode = DesktopScaleMode.FIT,
 )
 
 object FullscreenPrefs {
@@ -75,6 +100,12 @@ object FullscreenPrefs {
         val presetName = sp.getString("preset", FullscreenPreset.SPLIT_KB_TOUCHPAD.name)
         val preset = runCatching { FullscreenPreset.valueOf(presetName!!) }
             .getOrDefault(FullscreenPreset.SPLIT_KB_TOUCHPAD)
+        val inputModeName = sp.getString("pcInputMode", PcScreenInputMode.TOUCH.name)
+        val pcInputMode = runCatching { PcScreenInputMode.valueOf(inputModeName!!) }
+            .getOrDefault(PcScreenInputMode.TOUCH)
+        val scaleModeName = sp.getString("pcScaleMode", DesktopScaleMode.FIT.name)
+        val pcScaleMode = runCatching { DesktopScaleMode.valueOf(scaleModeName!!) }
+            .getOrDefault(DesktopScaleMode.FIT)
         return FullscreenLayoutConfig(
             preset = preset,
             showDesktopScreen = sp.getBoolean("showDesktopScreen", false),
@@ -85,6 +116,9 @@ object FullscreenPrefs {
             showArrowPad = sp.getBoolean("showArrowPad", true),
             showMediaControls = sp.getBoolean("showMediaControls", false),
             lockLandscape = sp.getBoolean("lockLandscape", false),
+            dragLock = sp.getBoolean("dragLock", false),
+            pcInputMode = pcInputMode,
+            pcScaleMode = pcScaleMode,
         )
     }
 
@@ -99,6 +133,9 @@ object FullscreenPrefs {
             .putBoolean("showArrowPad", cfg.showArrowPad)
             .putBoolean("showMediaControls", cfg.showMediaControls)
             .putBoolean("lockLandscape", cfg.lockLandscape)
+            .putBoolean("dragLock", cfg.dragLock)
+            .putString("pcInputMode", cfg.pcInputMode.name)
+            .putString("pcScaleMode", cfg.pcScaleMode.name)
             .apply()
     }
 
@@ -140,7 +177,7 @@ object FullscreenPrefs {
                 showTouchpad = false,
                 showMouseButtons = false,
                 showFullKeyboard = false,
-                showShortcuts = true,
+                showShortcuts = false,
                 showArrowPad = false,
                 showMediaControls = false,
             )
@@ -184,6 +221,25 @@ fun FullscreenControllerOverlay(
     var showCustomizer by remember { mutableStateOf(false) }
     var showComboBuilder by remember { mutableStateOf(false) }
     var customShortcuts by remember { mutableStateOf(CustomShortcutStore.load(context)) }
+    val pureScreenMode = config.showDesktopScreen &&
+        !config.showTouchpad &&
+        !config.showFullKeyboard &&
+        !config.showMouseButtons &&
+        !config.showArrowPad &&
+        !config.showMediaControls
+    var menuExpanded by remember(pureScreenMode) { mutableStateOf(!pureScreenMode) }
+    var hudInteractTick by remember { mutableIntStateOf(0) }
+    var zoomMode by remember { mutableStateOf(false) }
+    var zoomState by remember { mutableStateOf(DesktopZoomState()) }
+    var notchOffsetX by remember { mutableFloatStateOf(0f) }
+
+    // Auto-collapse overlay HUD after 5 s of inactivity when no sub-panel is open.
+    LaunchedEffect(menuExpanded, hudInteractTick, showCustomizer, showComboBuilder, pureScreenMode) {
+        if (menuExpanded && pureScreenMode && !showCustomizer && !showComboBuilder) {
+            delay(5_000L)
+            menuExpanded = false
+        }
+    }
 
     // 3-state sticky OS modifiers (OFF -> ARMED -> LOCKED)
     var shiftState by remember { mutableStateOf(StickyModState.OFF) }
@@ -262,101 +318,44 @@ fun FullscreenControllerOverlay(
         onDispose { releaseAllMods() }
     }
 
-    Column(
-        modifier = Modifier
+    val outerBg = if (config.showDesktopScreen && !config.showTouchpad && !config.showFullKeyboard) {
+        Color.Black
+    } else {
+        cs.background
+    }
+    val outerModifier = if (pureScreenMode) {
+        Modifier
             .fillMaxSize()
-            .background(cs.background)
+            .background(Color.Black)
+    } else {
+        Modifier
+            .fillMaxSize()
+            .background(outerBg)
             .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        // Top toolbar with quick Screen On/Off pill
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+    }
+
+    Box(modifier = outerModifier) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(if (pureScreenMode) 0.dp else 6.dp),
         ) {
-            OutlinedButton(
-                onClick = {
-                    releaseAllMods()
-                    onExit()
-                },
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            ) { Text("Exit", fontSize = 12.sp) }
-            FilterChip(
-                selected = config.showDesktopScreen,
-                onClick = {
-                    val nextOn = !config.showDesktopScreen
-                    val next = config.copy(
-                        preset = FullscreenPreset.CUSTOM,
-                        showDesktopScreen = nextOn,
-                    )
-                    onConfigChange(next)
-                    onSetDesktopStream(nextOn)
-                },
-                label = { Text(if (config.showDesktopScreen) "Screen: ON" else "Screen: OFF", fontSize = 11.sp) },
-            )
-            OutlinedButton(
-                onClick = { showCustomizer = !showCustomizer },
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            ) { Text(if (showCustomizer) "Done" else "Layout", fontSize = 12.sp) }
-            OutlinedButton(
-                onClick = { showComboBuilder = !showComboBuilder },
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            ) { Text(if (showComboBuilder) "Hide Combo" else "+ Combo", fontSize = 12.sp) }
-            OutlinedButton(
-                onClick = onToggleLandscape,
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            ) { Text(if (config.lockLandscape) "Portrait" else "Land", fontSize = 12.sp) }
-        }
+            if (!pureScreenMode && config.showShortcuts) {
+                ShortcutStrip(
+                    combos = customShortcuts + ShortcutDefaults.builtIns,
+                    onRun = { combo ->
+                        releaseAllMods()
+                        ShortcutDefaults.dispatchCombo(combo, onInputPacket)
+                    },
+                    onRemoveCustom = { id ->
+                        val updated = customShortcuts.filterNot { it.id == id }
+                        customShortcuts = updated
+                        CustomShortcutStore.save(context, updated)
+                    },
+                )
+            }
 
-        if (showCustomizer) {
-            FullscreenCustomizerPanel(
-                config = config,
-                onConfigChange = { next ->
-                    val screenChanged = next.showDesktopScreen != config.showDesktopScreen
-                    onConfigChange(next)
-                    if (screenChanged) onSetDesktopStream(next.showDesktopScreen)
-                },
-            )
-        }
-
-        if (config.showShortcuts || showComboBuilder) {
-            ShortcutStrip(
-                combos = customShortcuts + ShortcutDefaults.builtIns,
-                onRun = { combo ->
-                    releaseAllMods()
-                    ShortcutDefaults.dispatchCombo(combo, onInputPacket)
-                },
-                onRemoveCustom = { id ->
-                    val updated = customShortcuts.filterNot { it.id == id }
-                    customShortcuts = updated
-                    CustomShortcutStore.save(context, updated)
-                },
-            )
-        }
-
-        if (showComboBuilder) {
-            ComboBuilderPanel(
-                onSend = { combo ->
-                    releaseAllMods()
-                    ShortcutDefaults.dispatchCombo(combo, onInputPacket)
-                },
-                onPin = { combo ->
-                    val updated = (listOf(combo) + customShortcuts).take(12)
-                    customShortcuts = updated
-                    CustomShortcutStore.save(context, updated)
-                },
-            )
-        }
-
-        BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
             val isWide = maxWidth > maxHeight
             val showPadOrKeys = config.showTouchpad || config.showFullKeyboard
 
@@ -367,6 +366,12 @@ fun FullscreenControllerOverlay(
                 ) {
                     DesktopStreamView(
                         modifier = Modifier.weight(1.25f).fillMaxHeight(),
+                        inputMode = config.pcInputMode,
+                        scaleMode = config.pcScaleMode,
+                        zoomMode = zoomMode,
+                        zoomState = zoomState,
+                        onZoomStateChange = { zoomState = it },
+                        dragLockEnabled = config.dragLock,
                         onInputPacket = onInputPacket,
                     )
                     Column(
@@ -381,6 +386,7 @@ fun FullscreenControllerOverlay(
                                         consumeArmedMods()
                                     }
                                 },
+                                dragLockEnabled = config.dragLock,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .weight(if (config.showFullKeyboard) 0.7f else 1f),
@@ -442,6 +448,7 @@ fun FullscreenControllerOverlay(
                                     consumeArmedMods()
                                 }
                             },
+                            dragLockEnabled = config.dragLock,
                             modifier = Modifier.weight(1f).fillMaxWidth(),
                         )
                         if (config.showMouseButtons) {
@@ -455,13 +462,19 @@ fun FullscreenControllerOverlay(
             } else {
                 Column(
                     modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (pureScreenMode) 0.dp else 6.dp),
                 ) {
                     if (config.showDesktopScreen) {
                         DesktopStreamView(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(if (showPadOrKeys) 0.95f else 1f),
+                            inputMode = config.pcInputMode,
+                            scaleMode = config.pcScaleMode,
+                            zoomMode = zoomMode,
+                            zoomState = zoomState,
+                            onZoomStateChange = { zoomState = it },
+                            dragLockEnabled = config.dragLock,
                             onInputPacket = onInputPacket,
                         )
                     }
@@ -473,6 +486,7 @@ fun FullscreenControllerOverlay(
                                     consumeArmedMods()
                                 }
                             },
+                            dragLockEnabled = config.dragLock,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(if (config.showFullKeyboard) 0.7f else 1f),
@@ -503,6 +517,257 @@ fun FullscreenControllerOverlay(
                     } else {
                         if (config.showArrowPad) ArrowPadRow(::sendKeyWithMods)
                         if (config.showMediaControls) MediaControlsRow(::sendKeyWithMods)
+                    }
+                }
+            }
+        }
+        }
+
+        // Draggable top-edge notch pill to open/hide controls & quick-lock Zoom/Pan.
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .offset { IntOffset(notchOffsetX.roundToInt(), 0) }
+                .padding(top = if (pureScreenMode) 4.dp else 0.dp)
+                .pointerInput(Unit) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        notchOffsetX = (notchOffsetX + dragAmount.x).coerceIn(-360f, 360f)
+                    }
+                },
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                color = Color(0xFF0F172A).copy(alpha = if (menuExpanded) 0.90f else 0.45f),
+                shape = RoundedCornerShape(999.dp),
+                modifier = Modifier
+                    .clickable {
+                        menuExpanded = !menuExpanded
+                        hudInteractTick += 1
+                    },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(24.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color.White.copy(alpha = 0.85f)),
+                    )
+                    Text(
+                        text = if (menuExpanded) "Hide" else "Menu",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                    )
+                }
+            }
+
+            if (config.showDesktopScreen) {
+                Surface(
+                    color = if (zoomMode) {
+                        Color(0xFF2563EB).copy(alpha = 0.92f)
+                    } else {
+                        Color(0xFF0F172A).copy(alpha = 0.45f)
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.clickable {
+                        zoomMode = !zoomMode
+                        hudInteractTick += 1
+                    },
+                ) {
+                    Text(
+                        text = if (zoomMode) "Zoom ON • Control OFF" else "Zoom",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+
+                if (zoomState.scale > 1.05f) {
+                    Surface(
+                        color = Color(0xFF0F172A).copy(alpha = 0.72f),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.clickable {
+                            zoomState = DesktopZoomState()
+                            zoomMode = false
+                        },
+                    ) {
+                        Text(
+                            text = "1×",
+                            color = Color.White,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Collapsible overlay HUD floats above the video without resizing/reflowing the stream.
+        AnimatedVisibility(
+            visible = menuExpanded,
+            enter = fadeIn() + slideInVertically { -it / 2 },
+            exit = fadeOut() + slideOutVertically { -it / 2 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .windowInsetsPadding(WindowInsets.displayCutout)
+                .padding(top = 34.dp, start = 8.dp, end = 8.dp),
+        ) {
+            Surface(
+                color = cs.surface.copy(alpha = 0.96f),
+                shape = RoundedCornerShape(16.dp),
+                shadowElevation = 8.dp,
+                tonalElevation = 4.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, cs.outline.copy(alpha = 0.4f), RoundedCornerShape(16.dp)),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(8.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                releaseAllMods()
+                                onExit()
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) { Text("Exit", fontSize = 11.sp) }
+                        FilterChip(
+                            selected = config.showDesktopScreen,
+                            onClick = {
+                                val nextOn = !config.showDesktopScreen
+                                val next = config.copy(
+                                    preset = FullscreenPreset.CUSTOM,
+                                    showDesktopScreen = nextOn,
+                                )
+                                onConfigChange(next)
+                                onSetDesktopStream(nextOn)
+                                hudInteractTick += 1
+                            },
+                            label = { Text(if (config.showDesktopScreen) "Screen: ON" else "Screen: OFF", fontSize = 11.sp) },
+                        )
+                        if (config.showDesktopScreen) {
+                            PcScreenInputMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = !zoomMode && config.pcInputMode == mode,
+                                    onClick = {
+                                        zoomMode = false
+                                        onConfigChange(config.copy(pcInputMode = mode))
+                                        hudInteractTick += 1
+                                    },
+                                    label = { Text(mode.shortLabel, fontSize = 11.sp) },
+                                )
+                            }
+                            FilterChip(
+                                selected = config.pcScaleMode == DesktopScaleMode.FILL,
+                                onClick = {
+                                    val nextScale = if (config.pcScaleMode == DesktopScaleMode.FIT) {
+                                        DesktopScaleMode.FILL
+                                    } else {
+                                        DesktopScaleMode.FIT
+                                    }
+                                    zoomState = DesktopZoomState()
+                                    onConfigChange(config.copy(pcScaleMode = nextScale))
+                                    hudInteractTick += 1
+                                },
+                                label = { Text(config.pcScaleMode.label, fontSize = 11.sp) },
+                            )
+                        }
+                        if (config.showTouchpad || config.pcInputMode == PcScreenInputMode.TRACKPAD) {
+                            FilterChip(
+                                selected = config.dragLock,
+                                onClick = {
+                                    onConfigChange(config.copy(dragLock = !config.dragLock))
+                                    hudInteractTick += 1
+                                },
+                                label = { Text("Drag Lock", fontSize = 11.sp) },
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showCustomizer = !showCustomizer
+                                hudInteractTick += 1
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) { Text(if (showCustomizer) "Done" else "Layout", fontSize = 11.sp) }
+                        OutlinedButton(
+                            onClick = {
+                                showComboBuilder = !showComboBuilder
+                                hudInteractTick += 1
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) { Text(if (showComboBuilder) "Hide Combo" else "+ Combo", fontSize = 11.sp) }
+                        OutlinedButton(
+                            onClick = {
+                                onToggleLandscape()
+                                hudInteractTick += 1
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = cs.onSurface),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) { Text(if (config.lockLandscape) "Portrait" else "Land", fontSize = 11.sp) }
+                    }
+
+                    if (showCustomizer) {
+                        FullscreenCustomizerPanel(
+                            config = config,
+                            onConfigChange = { next ->
+                                val screenChanged = next.showDesktopScreen != config.showDesktopScreen
+                                onConfigChange(next)
+                                if (screenChanged) onSetDesktopStream(next.showDesktopScreen)
+                                hudInteractTick += 1
+                            },
+                        )
+                    }
+
+                    if (config.showShortcuts || showComboBuilder || pureScreenMode) {
+                        ShortcutStrip(
+                            combos = customShortcuts + ShortcutDefaults.builtIns,
+                            onRun = { combo ->
+                                releaseAllMods()
+                                ShortcutDefaults.dispatchCombo(combo, onInputPacket)
+                                hudInteractTick += 1
+                            },
+                            onRemoveCustom = { id ->
+                                val updated = customShortcuts.filterNot { it.id == id }
+                                customShortcuts = updated
+                                CustomShortcutStore.save(context, updated)
+                                hudInteractTick += 1
+                            },
+                        )
+                    }
+
+                    if (showComboBuilder) {
+                        ComboBuilderPanel(
+                            onSend = { combo ->
+                                releaseAllMods()
+                                ShortcutDefaults.dispatchCombo(combo, onInputPacket)
+                                hudInteractTick += 1
+                            },
+                            onPin = { combo ->
+                                val updated = (listOf(combo) + customShortcuts).take(12)
+                                customShortcuts = updated
+                                CustomShortcutStore.save(context, updated)
+                                hudInteractTick += 1
+                            },
+                        )
                     }
                 }
             }
@@ -673,6 +938,7 @@ private fun ToggleItem(label: String, checked: Boolean, onToggle: (Boolean) -> U
 fun RawTouchpadArea(
     onInputPacket: (InputPacket) -> Unit,
     modifier: Modifier = Modifier,
+    dragLockEnabled: Boolean = false,
 ) {
     val cs = MaterialTheme.colorScheme
     var dragging by remember { mutableStateOf(false) }
@@ -689,12 +955,17 @@ fun RawTouchpadArea(
             .touchpadGestures(
                 onInputPacket = onInputPacket,
                 onDraggingChanged = { dragging = it },
+                dragLockEnabled = dragLockEnabled,
             ),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = if (dragging) {
-                "Dragging — lift finger to drop"
+                if (dragLockEnabled) {
+                    "Drag locked — tap once to drop"
+                } else {
+                    "Dragging — lift finger to drop"
+                }
             } else {
                 "1-finger: Move / Tap / Double-tap & drag • 2-finger: Scroll / Right"
             },
