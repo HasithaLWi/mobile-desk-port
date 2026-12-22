@@ -1,3 +1,8 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
 use bridge_protocol::{InputPacket, InputPacketKind};
 use serde::{Deserialize, Serialize};
 
@@ -39,11 +44,42 @@ pub struct TapKeyBinding {
     pub target: NormPoint,
 }
 
+/// Active input backend used during Game Mode (Pro Mode / `scrcpy-server`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum GameInputBackend {
+    #[default]
+    TouchMapper,
+    UhidKeyboardMouse,
+    UhidGamepad,
+}
+
+/// User-selectable hotkey to lock/unlock cursor & enter/exit Game Mode.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum GameToggleKey {
+    #[default]
+    F1,
+    Backquote,
+}
+
+fn default_profile_id() -> String {
+    "fps-touch".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KeymapProfile {
+    #[serde(default = "default_profile_id")]
+    pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub backend: GameInputBackend,
+    #[serde(default)]
+    pub toggle_key: GameToggleKey,
+    #[serde(default = "default_true")]
     pub use_uhid_when_available: bool,
-    pub touch_jitter_px: f32,
     pub wasd_pad: Option<WasdPadBinding>,
     pub mouse_look: Option<MouseLookBinding>,
     pub tap_bindings: Vec<TapKeyBinding>,
@@ -51,16 +87,24 @@ pub struct KeymapProfile {
 
 impl Default for KeymapProfile {
     fn default() -> Self {
+        Self::fps_touch_preset()
+    }
+}
+
+impl KeymapProfile {
+    pub fn fps_touch_preset() -> Self {
         Self {
-            name: "Default Touch + Keyboard".into(),
-            use_uhid_when_available: true,
-            touch_jitter_px: 0.0,
+            id: "fps-touch".into(),
+            name: "FPS Touch Template".into(),
+            backend: GameInputBackend::TouchMapper,
+            toggle_key: GameToggleKey::F1,
+            use_uhid_when_available: false,
             wasd_pad: Some(WasdPadBinding {
                 center: NormPoint { x: 0.18, y: 0.72 },
                 radius: 0.09,
             }),
             mouse_look: Some(MouseLookBinding {
-                anchor: NormPoint { x: 0.72, y: 0.50 },
+                anchor: NormPoint { x: 0.70, y: 0.50 },
                 sensitivity_x: 0.0018,
                 sensitivity_y: 0.0018,
                 fire_button: Some(NormPoint { x: 0.88, y: 0.78 }),
@@ -75,12 +119,82 @@ impl Default for KeymapProfile {
                     key_name: "KeyR".into(),
                     target: NormPoint { x: 0.80, y: 0.88 },
                 },
+                TapKeyBinding {
+                    key_name: "KeyC".into(),
+                    target: NormPoint { x: 0.80, y: 0.74 },
+                },
             ],
         }
     }
-}
 
-impl KeymapProfile {
+    pub fn moba_action_preset() -> Self {
+        Self {
+            id: "moba-action".into(),
+            name: "MOBA / Action Touch".into(),
+            backend: GameInputBackend::TouchMapper,
+            toggle_key: GameToggleKey::F1,
+            use_uhid_when_available: false,
+            wasd_pad: Some(WasdPadBinding {
+                center: NormPoint { x: 0.16, y: 0.75 },
+                radius: 0.10,
+            }),
+            mouse_look: None,
+            tap_bindings: vec![
+                TapKeyBinding {
+                    key_name: "KeyJ".into(),
+                    target: NormPoint { x: 0.88, y: 0.78 },
+                },
+                TapKeyBinding {
+                    key_name: "KeyK".into(),
+                    target: NormPoint { x: 0.79, y: 0.84 },
+                },
+                TapKeyBinding {
+                    key_name: "KeyL".into(),
+                    target: NormPoint { x: 0.77, y: 0.67 },
+                },
+                TapKeyBinding {
+                    key_name: "KeyU".into(),
+                    target: NormPoint { x: 0.86, y: 0.58 },
+                },
+            ],
+        }
+    }
+
+    pub fn uhid_kbm_preset() -> Self {
+        Self {
+            id: "uhid-kbm".into(),
+            name: "Native KB + Mouse (UHID)".into(),
+            backend: GameInputBackend::UhidKeyboardMouse,
+            toggle_key: GameToggleKey::F1,
+            use_uhid_when_available: true,
+            wasd_pad: None,
+            mouse_look: None,
+            tap_bindings: Vec::new(),
+        }
+    }
+
+    pub fn uhid_gamepad_preset() -> Self {
+        Self {
+            id: "uhid-gamepad".into(),
+            name: "Native Controller (UHID)".into(),
+            backend: GameInputBackend::UhidGamepad,
+            toggle_key: GameToggleKey::F1,
+            use_uhid_when_available: true,
+            wasd_pad: None,
+            mouse_look: None,
+            tap_bindings: Vec::new(),
+        }
+    }
+
+    pub fn starter_profiles() -> Vec<Self> {
+        vec![
+            Self::fps_touch_preset(),
+            Self::moba_action_preset(),
+            Self::uhid_kbm_preset(),
+            Self::uhid_gamepad_preset(),
+        ]
+    }
+
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
@@ -143,25 +257,71 @@ impl KeymapProfile {
     }
 }
 
-/// Applies optional deterministic pixel jitter offset converted to normalized screen space.
-pub fn apply_touch_jitter(
-    point: NormPoint,
-    jitter_px: f32,
-    screen_w: u32,
-    screen_h: u32,
-    seed: u64,
-) -> NormPoint {
-    if jitter_px <= 0.0 || screen_w == 0 || screen_h == 0 {
-        return point;
+pub fn sanitize_profile_id(id: &str) -> String {
+    let cleaned: String = id
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "custom-profile".into()
+    } else {
+        trimmed.chars().take(48).collect()
     }
-    let hx = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-    let hy = hx.wrapping_mul(6364136223846793005).wrapping_add(1);
-    let rx = ((hx >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
-    let ry = ((hy >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0;
-    NormPoint {
-        x: (point.x + (rx * jitter_px) / screen_w as f32).clamp(0.0, 1.0),
-        y: (point.y + (ry * jitter_px) / screen_h as f32).clamp(0.0, 1.0),
+}
+
+pub fn default_keymaps_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|base| PathBuf::from(base).join("MobiDock").join("keymaps"))
+}
+
+pub fn load_profiles_from_dir(dir: &Path) -> Vec<KeymapProfile> {
+    let mut profiles = KeymapProfile::starter_profiles();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path) {
+                if let Ok(p) = KeymapProfile::from_json(&raw) {
+                    if let Some(existing) = profiles.iter_mut().find(|e| e.id == p.id) {
+                        *existing = p;
+                    } else {
+                        profiles.push(p);
+                    }
+                }
+            }
+        }
     }
+    profiles
+}
+
+pub fn save_profile_to_dir(dir: &Path, profile: &KeymapProfile) -> Result<KeymapProfile, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create keymaps dir: {e}"))?;
+    let mut saved = profile.clone();
+    saved.id = sanitize_profile_id(&profile.id);
+    let path = dir.join(format!("{}.json", saved.id));
+    let json = saved.to_json().map_err(|e| format!("serialize profile: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("write profile: {e}"))?;
+    Ok(saved)
+}
+
+pub fn delete_profile_from_dir(dir: &Path, id: &str) -> Result<(), String> {
+    let safe_id = sanitize_profile_id(id);
+    let path = dir.join(format!("{safe_id}.json"));
+    if path.exists() {
+        fs::remove_file(path).map_err(|e| format!("delete profile: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -189,9 +349,24 @@ mod tests {
         let p = look.apply_delta(10_000.0, -10_000.0);
         assert_eq!(p.x, 1.0);
         assert_eq!(p.y, 0.0);
+    }
 
-        let j = apply_touch_jitter(NormPoint { x: 0.5, y: 0.5 }, 4.0, 1080, 2400, 99);
-        assert!((j.x - 0.5).abs() <= 4.0 / 1080.0 + 1e-6);
-        assert!((j.y - 0.5).abs() <= 4.0 / 2400.0 + 1e-6);
+    #[test]
+    fn profile_store_saves_loads_and_deletes_custom_json() {
+        let dir = std::env::temp_dir().join("mobidock-keymap-store-test");
+        let _ = fs::remove_dir_all(&dir);
+        let mut custom = KeymapProfile::moba_action_preset();
+        custom.id = "My Game!".into();
+        custom.name = "My Game".into();
+        let saved = save_profile_to_dir(&dir, &custom).unwrap();
+        assert_eq!(saved.id, "my-game");
+
+        let list = load_profiles_from_dir(&dir);
+        assert!(list.iter().any(|p| p.id == "my-game"));
+
+        delete_profile_from_dir(&dir, &saved.id).unwrap();
+        let after = load_profiles_from_dir(&dir);
+        assert!(!after.iter().any(|p| p.id == "my-game"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

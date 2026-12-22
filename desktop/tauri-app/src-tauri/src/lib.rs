@@ -1,3 +1,4 @@
+mod gamepad;
 mod scrcpy_session;
 
 use std::{
@@ -11,15 +12,20 @@ use std::{
 
 use bridge_daemon::{AudioSettings, BridgeDaemon, BridgeSnapshot, DaemonConfig, DesktopStreamControl};
 use bridge_mirror::{
-    new_live_video_slot, viewport::native::ViewportController, KeymapProfile, LiveVideoSlot,
-    ViewportConfig,
+    default_keymaps_dir, delete_profile_from_dir, load_profiles_from_dir, new_live_video_slot,
+    save_profile_to_dir, viewport::native::ViewportController, GameToggleKey, KeymapProfile,
+    LiveVideoSlot, ViewportConfig,
 };
 use bridge_protocol::{format_pairing_uri, pb::NotificationAction};
-use bridge_transport::adb::{check_adb_environment, AdbDevice, AdbEnvironmentStatus, AdbManager};
+use bridge_transport::adb::{
+    check_adb_environment, install_pro_mode_tools as win_install_pro_tools, AdbDevice,
+    AdbEnvironmentStatus, AdbManager,
+};
 use bridge_win_native::{
     audio_io::{list_output_devices as win_list_audio_devices, AudioOutputDeviceInfo},
     capture::{list_monitors as win_list_monitors, MonitorInfo},
 };
+use gamepad::{GamepadBridge, GamepadStatus};
 use qrcode::{render::svg, QrCode};
 use scrcpy_session::{ScrcpyController, ScrcpyStatus};
 use serde::{Deserialize, Serialize};
@@ -39,6 +45,10 @@ fn default_volume() -> f32 {
     1.0
 }
 
+fn default_profile_id() -> String {
+    "fps-touch".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPrefs {
     pub close_to_tray: bool,
@@ -56,6 +66,10 @@ pub struct DesktopPrefs {
     pub mic_output_device: Option<String>,
     #[serde(default = "default_true")]
     pub send_pc_audio: bool,
+    #[serde(default = "default_profile_id")]
+    pub active_game_profile_id: String,
+    #[serde(default)]
+    pub game_toggle_key: GameToggleKey,
 }
 
 impl Default for DesktopPrefs {
@@ -72,6 +86,8 @@ impl Default for DesktopPrefs {
             phone_audio_volume: 1.0,
             mic_output_device: None,
             send_pc_audio: true,
+            active_game_profile_id: default_profile_id(),
+            game_toggle_key: GameToggleKey::F1,
         }
     }
 }
@@ -118,9 +134,51 @@ struct AppState {
     video_slot: LiveVideoSlot,
     viewport: ViewportController,
     scrcpy: ScrcpyController,
+    gamepad: GamepadBridge,
     session_running: Arc<AtomicBool>,
     shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
     prefs: Arc<std::sync::Mutex<DesktopPrefs>>,
+}
+
+fn load_all_profiles() -> Vec<KeymapProfile> {
+    if let Some(dir) = default_keymaps_dir() {
+        load_profiles_from_dir(&dir)
+    } else {
+        KeymapProfile::starter_profiles()
+    }
+}
+
+fn find_active_profile(prefs: &DesktopPrefs) -> KeymapProfile {
+    let profiles = load_all_profiles();
+    profiles
+        .into_iter()
+        .find(|p| p.id == prefs.active_game_profile_id)
+        .unwrap_or_else(KeymapProfile::fps_touch_preset)
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -206,9 +264,24 @@ fn open_viewport_for_app(app: &AppHandle, virtual_display: bool) -> Result<Strin
                 let _ = guard.send_remote_input(cmd);
             }
         });
-    state
-        .viewport
-        .open_or_show(cfg, state.video_slot.clone(), Some(on_remote_input))
+    let scrcpy_game = state.scrcpy.clone();
+    let on_game_packets: bridge_mirror::viewport::native::RawScrcpyCallback =
+        Arc::new(move |pkts| {
+            let _ = scrcpy_game.send_raw_packets(&pkts);
+        });
+    let (profile, toggle_key) = state
+        .prefs
+        .lock()
+        .map(|p| (find_active_profile(&p), p.game_toggle_key))
+        .unwrap_or_else(|_| (KeymapProfile::fps_touch_preset(), GameToggleKey::F1));
+    state.viewport.open_or_show_with_game(
+        cfg,
+        state.video_slot.clone(),
+        Some(on_remote_input),
+        Some(on_game_packets),
+        profile,
+        toggle_key,
+    )
 }
 
 #[tauri::command]
@@ -485,6 +558,105 @@ async fn get_default_keymap() -> Result<KeymapProfile, String> {
 }
 
 #[tauri::command]
+async fn install_pro_mode_tools() -> Result<String, String> {
+    tokio::task::spawn_blocking(win_install_pro_tools)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn list_game_profiles() -> Result<Vec<KeymapProfile>, String> {
+    Ok(load_all_profiles())
+}
+
+#[tauri::command]
+async fn save_game_profile(
+    state: State<'_, AppState>,
+    profile: KeymapProfile,
+) -> Result<KeymapProfile, String> {
+    let dir = default_keymaps_dir()
+        .ok_or_else(|| "Could not resolve %APPDATA%\\MobiDock\\keymaps directory.".to_string())?;
+    let saved = save_profile_to_dir(&dir, &profile)?;
+    if let Ok(mut guard) = state.prefs.lock() {
+        guard.active_game_profile_id = saved.id.clone();
+        guard.game_toggle_key = saved.toggle_key;
+        save_prefs(&guard);
+    };
+    state.viewport.set_game_profile(saved.clone());
+    Ok(saved)
+}
+
+#[tauri::command]
+async fn delete_game_profile(id: String) -> Result<Vec<KeymapProfile>, String> {
+    let dir = default_keymaps_dir()
+        .ok_or_else(|| "Could not resolve %APPDATA%\\MobiDock\\keymaps directory.".to_string())?;
+    delete_profile_from_dir(&dir, &id)?;
+    Ok(load_all_profiles())
+}
+
+#[tauri::command]
+async fn set_active_game_profile(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<KeymapProfile, String> {
+    let found = load_all_profiles()
+        .into_iter()
+        .find(|p| p.id == id)
+        .ok_or_else(|| format!("Profile not found: {id}"))?;
+    if let Ok(mut guard) = state.prefs.lock() {
+        guard.active_game_profile_id = found.id.clone();
+        save_prefs(&guard);
+    };
+    state.viewport.set_game_profile(found.clone());
+    Ok(found)
+}
+
+#[tauri::command]
+async fn set_game_toggle_key(
+    state: State<'_, AppState>,
+    key: GameToggleKey,
+) -> Result<GameToggleKey, String> {
+    if let Ok(mut guard) = state.prefs.lock() {
+        guard.game_toggle_key = key;
+        save_prefs(&guard);
+    };
+    state.viewport.set_game_toggle_key(key);
+    Ok(key)
+}
+
+#[tauri::command]
+async fn capture_live_frame_data_url(state: State<'_, AppState>) -> Result<String, String> {
+    let frame = state
+        .video_slot
+        .lock()
+        .map_err(|_| "video slot poisoned".to_string())?
+        .as_ref()
+        .map(|(_, f)| f.clone())
+        .ok_or_else(|| "No live frame yet — start Phone Screen Share or Pro Mode first.".to_string())?;
+    let bmp = tokio::task::spawn_blocking(move || frame.to_bmp_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    if bmp.is_empty() {
+        return Err("Frame buffer could not be encoded.".into());
+    }
+    Ok(format!("data:image/bmp;base64,{}", base64_encode(&bmp)))
+}
+
+#[tauri::command]
+async fn get_gamepad_status(state: State<'_, AppState>) -> Result<GamepadStatus, String> {
+    Ok(state.gamepad.status())
+}
+
+#[tauri::command]
+async fn set_gamepad_passthrough(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<GamepadStatus, String> {
+    state.gamepad.set_passthrough(enabled);
+    Ok(state.gamepad.status())
+}
+
+#[tauri::command]
 async fn launch_native_viewport(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -520,14 +692,30 @@ async fn launch_native_viewport(
                 let _ = guard.send_remote_input(cmd);
             }
         });
+    let scrcpy_game = state.scrcpy.clone();
+    let on_game_packets: bridge_mirror::viewport::native::RawScrcpyCallback =
+        Arc::new(move |pkts| {
+            let _ = scrcpy_game.send_raw_packets(&pkts);
+        });
+    let (profile, toggle_key) = state
+        .prefs
+        .lock()
+        .map(|p| (find_active_profile(&p), p.game_toggle_key))
+        .unwrap_or_else(|_| (KeymapProfile::fps_touch_preset(), GameToggleKey::F1));
     let _ = app;
-    state
-        .viewport
-        .open_or_show(cfg, state.video_slot.clone(), Some(on_remote_input))
+    state.viewport.open_or_show_with_game(
+        cfg,
+        state.video_slot.clone(),
+        Some(on_remote_input),
+        Some(on_game_packets),
+        profile,
+        toggle_key,
+    )
 }
 
 #[tauri::command]
 async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.gamepad.stop();
     state.scrcpy.stop();
     if let Some(tx) = state.shutdown_tx.lock().await.take() {
         let _ = tx.send(true);
@@ -546,6 +734,10 @@ pub fn run() {
     let initial_prefs = load_prefs();
     let launched_minimized = std::env::args().any(|a| a == "--minimized");
 
+    let scrcpy = ScrcpyController::new();
+    let gamepad = GamepadBridge::new();
+    gamepad.spawn_poller(scrcpy.clone());
+
     tauri::Builder::default()
         // single-instance MUST be registered first so launching a second copy focuses this one.
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -560,7 +752,8 @@ pub fn run() {
             daemon: Arc::new(RwLock::new(daemon)),
             video_slot,
             viewport: ViewportController::new(),
-            scrcpy: ScrcpyController::new(),
+            scrcpy,
+            gamepad,
             session_running: Arc::new(AtomicBool::new(false)),
             shutdown_tx: Arc::new(Mutex::new(None)),
             prefs: Arc::new(std::sync::Mutex::new(initial_prefs.clone())),
@@ -658,6 +851,7 @@ pub fn run() {
                     }
                     "quit" => {
                         let state = app.state::<AppState>();
+                        state.gamepad.stop();
                         state.scrcpy.stop();
                         if let Ok(mut guard) = state.shutdown_tx.try_lock() {
                             if let Some(tx) = guard.take() {
@@ -772,7 +966,16 @@ pub fn run() {
             list_adb_devices,
             pair_adb_wireless,
             connect_adb_wireless,
+            install_pro_mode_tools,
             get_default_keymap,
+            list_game_profiles,
+            save_game_profile,
+            delete_game_profile,
+            set_active_game_profile,
+            set_game_toggle_key,
+            capture_live_frame_data_url,
+            get_gamepad_status,
+            set_gamepad_passthrough,
             launch_native_viewport,
             quit_app
         ])

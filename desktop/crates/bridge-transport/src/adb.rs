@@ -93,9 +93,9 @@ pub fn check_adb_environment() -> AdbEnvironmentStatus {
     let jar = find_scrcpy_server_jar();
     let hint = match (adb.is_some(), jar.is_some()) {
         (true, true) => "Pro Mode ready (ADB + scrcpy-server detected).".into(),
-        (false, false) => "Install Android Platform-Tools (adb.exe) and place scrcpy-server.jar in %APPDATA%\\MobiDock\\ (or next to MobiDock.exe) to enable Pro Mode.".into(),
-        (false, true) => "adb.exe not found. Add platform-tools to PATH or place adb.exe next to MobiDock.exe.".into(),
-        (true, false) => "ADB found, but scrcpy-server.jar was not found. Place scrcpy-server.jar in %APPDATA%\\MobiDock\\ or set SCRCPY_SERVER_PATH.".into(),
+        (false, false) => "Click 'Install Pro Mode Tools' below to fetch official Google Platform-Tools (adb.exe) and scrcpy-server v3.1 (Apache 2.0) into %APPDATA%\\MobiDock\\.".into(),
+        (false, true) => "adb.exe not found. Click 'Install Pro Mode Tools' or add platform-tools to PATH.".into(),
+        (true, false) => "ADB found, but scrcpy-server.jar was not found. Click 'Install Pro Mode Tools' or place scrcpy-server.jar in %APPDATA%\\MobiDock\\.".into(),
     };
     AdbEnvironmentStatus {
         adb_available: adb.is_some(),
@@ -103,6 +103,100 @@ pub fn check_adb_environment() -> AdbEnvironmentStatus {
         scrcpy_available: jar.is_some(),
         scrcpy_jar_path: jar.map(|p| p.display().to_string()),
         hint,
+    }
+}
+
+pub const PLATFORM_TOOLS_WIN_URL: &str =
+    "https://dl.google.com/android/repository/platform-tools-latest-windows.zip";
+pub const SCRCPY_SERVER_V31_URL: &str =
+    "https://github.com/Genymobile/scrcpy/releases/download/v3.1/scrcpy-server-v3.1";
+
+/// Downloads official Google Platform-Tools and Apache-2.0 `scrcpy-server` v3.1 into
+/// `%APPDATA%\MobiDock\` using Windows' built-in `curl.exe` and `tar.exe` (no SDK redistribution).
+pub fn install_pro_mode_tools() -> Result<String, String> {
+    if !cfg!(target_os = "windows") {
+        return Err("Automatic Pro Mode tool download is currently Windows-only.".into());
+    }
+    let base = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|p| PathBuf::from(p).join("MobiDock"))
+        .ok_or_else(|| "Could not resolve %APPDATA% directory.".to_string())?;
+    std::fs::create_dir_all(&base).map_err(|e| format!("create MobiDock dir: {e}"))?;
+
+    let mut installed = Vec::new();
+    if find_adb_binary().is_none() {
+        let zip_path = base.join("platform-tools-latest-windows.zip");
+        let status = Command::new("curl.exe")
+            .args([
+                "-fSL",
+                "--retry",
+                "2",
+                PLATFORM_TOOLS_WIN_URL,
+                "-o",
+                &zip_path.to_string_lossy(),
+            ])
+            .status()
+            .map_err(|e| format!("failed to run curl.exe for platform-tools: {e}"))?;
+        if !status.success() {
+            return Err("Failed to download Google Platform-Tools. Check internet connection.".into());
+        }
+        // Windows 10 1803+ ships bsdtar (`tar.exe`), which extracts `.zip` archives cleanly.
+        let extract_ok = Command::new("tar.exe")
+            .args([
+                "-xf",
+                &zip_path.to_string_lossy(),
+                "-C",
+                &base.to_string_lossy(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !extract_ok {
+            let ps_cmd = format!(
+                "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+                zip_path.to_string_lossy().replace('\'', "''"),
+                base.to_string_lossy().replace('\'', "''")
+            );
+            let ps_status = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps_cmd])
+                .status()
+                .map_err(|e| format!("failed to extract platform-tools: {e}"))?;
+            if !ps_status.success() {
+                return Err("Downloaded platform-tools zip, but extraction failed.".into());
+            }
+        }
+        let _ = std::fs::remove_file(&zip_path);
+        installed.push("platform-tools (adb.exe)");
+    }
+
+    if find_scrcpy_server_jar().is_none() {
+        let jar_path = base.join("scrcpy-server.jar");
+        let status = Command::new("curl.exe")
+            .args([
+                "-fSL",
+                "--retry",
+                "2",
+                SCRCPY_SERVER_V31_URL,
+                "-o",
+                &jar_path.to_string_lossy(),
+            ])
+            .status()
+            .map_err(|e| format!("failed to run curl.exe for scrcpy-server: {e}"))?;
+        if !status.success() {
+            return Err("Failed to download scrcpy-server v3.1. Check internet connection.".into());
+        }
+        installed.push("scrcpy-server v3.1");
+    }
+
+    let check = check_adb_environment();
+    if check.adb_available && check.scrcpy_available {
+        if installed.is_empty() {
+            Ok("Pro Mode tools are already installed and ready.".into())
+        } else {
+            Ok(format!("Installed {} into {}.", installed.join(" + "), base.display()))
+        }
+    } else {
+        Err(format!("Install incomplete: {}", check.hint))
     }
 }
 
@@ -329,6 +423,15 @@ fn find_adb_binary() -> Option<PathBuf> {
             if candidate.is_file() {
                 return Some(candidate);
             }
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let candidate = PathBuf::from(appdata)
+            .join("MobiDock")
+            .join("platform-tools")
+            .join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {

@@ -3,6 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import mobidockIcon from "./assets/mobidock-icon.png";
 import mobidockWordmark from "./assets/mobidock-wordmark.png";
+import KeymapEditor, { type GameToggleKey, type KeymapProfile } from "./KeymapEditor";
+
+interface GamepadStatus {
+  connected: boolean;
+  name: string | null;
+  passthrough_active: boolean;
+  last_summary: string;
+}
 
 interface NotificationEntry {
   notification_id: string;
@@ -48,6 +56,8 @@ interface DesktopPrefs {
   phone_audio_volume: number;
   mic_output_device: string | null;
   send_pc_audio: boolean;
+  active_game_profile_id: string;
+  game_toggle_key: GameToggleKey;
 }
 
 const DEFAULT_PREFS: DesktopPrefs = {
@@ -62,6 +72,8 @@ const DEFAULT_PREFS: DesktopPrefs = {
   phone_audio_volume: 1.0,
   mic_output_device: null,
   send_pc_audio: true,
+  active_game_profile_id: "fps-touch",
+  game_toggle_key: "F1",
 };
 
 interface AudioOutputDeviceInfo {
@@ -133,7 +145,7 @@ interface BridgeSnapshot {
 }
 
 const FALLBACK_SNAPSHOT: BridgeSnapshot = {
-  version: "0.5.0",
+  version: "0.6.0",
   listening: false,
   host_ips: ["192.168.1.100"],
   selected_ip: "192.168.1.100",
@@ -223,6 +235,16 @@ export default function App() {
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [desktopPrefs, setDesktopPrefs] = useState<DesktopPrefs>(DEFAULT_PREFS);
   const [audioDevices, setAudioDevices] = useState<AudioOutputDeviceInfo[]>([]);
+  const [gameProfiles, setGameProfiles] = useState<KeymapProfile[]>([]);
+  const [showKeymapEditor, setShowKeymapEditor] = useState(false);
+  const [editorBgUrl, setEditorBgUrl] = useState<string | null>(null);
+  const [installingTools, setInstallingTools] = useState(false);
+  const [gamepadStatus, setGamepadStatus] = useState<GamepadStatus>({
+    connected: false,
+    name: null,
+    passthrough_active: false,
+    last_summary: "No PC controller detected.",
+  });
   const [statusMessage, setStatusMessage] = useState<string>(
     "Ready. Click Start Listening, then scan the QR code from MobiDock on your phone.",
   );
@@ -265,6 +287,12 @@ export default function App() {
     void invoke<AudioOutputDeviceInfo[]>("list_audio_output_devices")
       .then((list) => setAudioDevices(list))
       .catch(() => {});
+    void invoke<KeymapProfile[]>("list_game_profiles")
+      .then((list) => setGameProfiles(list))
+      .catch(() => {});
+    void invoke<GamepadStatus>("get_gamepad_status")
+      .then((gs) => setGamepadStatus(gs))
+      .catch(() => {});
     void invoke<AdbEnvStatus>("check_adb_status")
       .then((env) => setAdbEnv(env))
       .catch(() => {});
@@ -279,6 +307,9 @@ export default function App() {
       void refreshSnapshot();
       void invoke<ScrcpyStatus>("get_scrcpy_status")
         .then((s) => setScrcpyStatus(s))
+        .catch(() => {});
+      void invoke<GamepadStatus>("get_gamepad_status")
+        .then((gs) => setGamepadStatus(gs))
         .catch(() => {});
     }, 1000);
     let unlisten: (() => void) | undefined;
@@ -492,14 +523,17 @@ export default function App() {
     }
   }
 
-  async function handleStartScrcpy(serial: string) {
+  async function handleStartScrcpy(
+    serial: string,
+    opts?: { maxSize?: number; maxFps?: number; bitrateBps?: number },
+  ) {
     if (!isTauriRuntime()) return;
     try {
       const msg = await invoke<string>("start_scrcpy_mirror", {
         serial,
-        maxSize: 1280,
-        maxFps: 60,
-        bitrateBps: 8_000_000,
+        maxSize: opts?.maxSize ?? 1280,
+        maxFps: opts?.maxFps ?? 60,
+        bitrateBps: opts?.bitrateBps ?? 8_000_000,
         virtualDisplay,
       });
       setAdbInlineMsg(msg);
@@ -509,6 +543,103 @@ export default function App() {
       const msg = String(err);
       setAdbInlineMsg(msg);
       setStatusMessage(msg);
+    }
+  }
+
+  async function handleInstallProTools() {
+    if (!isTauriRuntime()) return;
+    setInstallingTools(true);
+    setAdbInlineMsg("Downloading Google Platform-Tools + scrcpy-server v3.1...");
+    try {
+      const msg = await invoke<string>("install_pro_mode_tools");
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
+      const env = await invoke<AdbEnvStatus>("check_adb_status");
+      setAdbEnv(env);
+      await handleRefreshAdb();
+    } catch (err) {
+      const msg = String(err);
+      setAdbInlineMsg(msg);
+      setStatusMessage(msg);
+    } finally {
+      setInstallingTools(false);
+    }
+  }
+
+  async function handleSelectGameProfile(id: string) {
+    setDesktopPrefs((prev) => ({ ...prev, active_game_profile_id: id }));
+    if (!isTauriRuntime()) return;
+    try {
+      const active = await invoke<KeymapProfile>("set_active_game_profile", { id });
+      setStatusMessage(`Game profile ready: ${active.name}`);
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleSelectToggleKey(key: GameToggleKey) {
+    setDesktopPrefs((prev) => ({ ...prev, game_toggle_key: key }));
+    if (!isTauriRuntime()) return;
+    try {
+      await invoke<GameToggleKey>("set_game_toggle_key", { key });
+      setStatusMessage(`Game Mode lock key set to ${key === "F1" ? "F1" : "` (Tilde)"}.`);
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleSaveGameProfile(profile: KeymapProfile) {
+    if (!isTauriRuntime()) return;
+    try {
+      const saved = await invoke<KeymapProfile>("save_game_profile", { profile });
+      const list = await invoke<KeymapProfile[]>("list_game_profiles");
+      setGameProfiles(list);
+      setDesktopPrefs((prev) => ({ ...prev, active_game_profile_id: saved.id }));
+      setShowKeymapEditor(false);
+      setStatusMessage(`Saved game profile: ${saved.name}`);
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleDeleteGameProfile(id: string) {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await invoke<KeymapProfile[]>("delete_game_profile", { id });
+      setGameProfiles(list);
+      if (desktopPrefs.active_game_profile_id === id && list.length > 0) {
+        await handleSelectGameProfile(list[0].id);
+      }
+      setShowKeymapEditor(false);
+      setStatusMessage("Game profile deleted.");
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleCaptureEditorFrame() {
+    if (!isTauriRuntime()) return;
+    try {
+      const dataUrl = await invoke<string>("capture_live_frame_data_url");
+      setEditorBgUrl(dataUrl);
+      setStatusMessage("Captured latest frame for keymap editor.");
+    } catch (err) {
+      setStatusMessage(String(err));
+    }
+  }
+
+  async function handleToggleGamepadPassthrough(enabled: boolean) {
+    if (!isTauriRuntime()) return;
+    try {
+      const next = await invoke<GamepadStatus>("set_gamepad_passthrough", { enabled });
+      setGamepadStatus(next);
+      setStatusMessage(
+        enabled
+          ? "PC controller passthrough enabled (requires active Pro Mode session)."
+          : "PC controller passthrough paused.",
+      );
+    } catch (err) {
+      setStatusMessage(String(err));
     }
   }
 
@@ -557,7 +688,7 @@ export default function App() {
           <div className="brand">
             <h1>
               MobiDock MobileDesk Bridge
-              <span className="version-pill">v{snapshot.version || "0.5.0"}</span>
+              <span className="version-pill">v{snapshot.version || "0.6.0"}</span>
             </h1>
             <p>Private local bridge between your Android phone and Windows PC</p>
           </div>
@@ -864,6 +995,17 @@ export default function App() {
                   <strong>6-digit code:</strong> Only for Developer Options → Wireless Debugging →
                   Pair device. Not needed for normal QR pairing.
                 </div>
+                {(!adbEnv || !adbEnv.adb_available || !adbEnv.scrcpy_available) && (
+                  <button
+                    className="btn btn-small"
+                    disabled={installingTools}
+                    onClick={() => void handleInstallProTools()}
+                  >
+                    {installingTools
+                      ? "Downloading Pro Mode Tools..."
+                      : "Install Pro Mode Tools (Google ADB + scrcpy v3.1)"}
+                  </button>
+                )}
                 {adbInlineMsg && <div className="note-box">{adbInlineMsg}</div>}
                 <div className="kv">
                   <span>Detected Devices</span>
@@ -969,6 +1111,95 @@ export default function App() {
       </section>
 
       <section className="card">
+        <h2>Gaming Mode &amp; Controller Passthrough</h2>
+        <div className="grid">
+          <div className="kv">
+            <span>Pro Mode Backend</span>
+            <strong>{scrcpyStatus.active ? `Active (${scrcpyStatus.serial})` : adbEnv?.adb_available && adbEnv?.scrcpy_available ? "Ready (Start Pro Mode)" : "Setup Needed"}</strong>
+          </div>
+          <div className="meta">
+            Open <strong>Live Screen</strong> during Pro Mode and press{" "}
+            <code>{desktopPrefs.game_toggle_key === "F1" ? "F1" : "`"}</code> to lock the cursor and
+            play using the active profile below. Press <code>Esc</code> or{" "}
+            <code>{desktopPrefs.game_toggle_key === "F1" ? "F1" : "`"}</code> to release.
+          </div>
+          <div style={{ display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: 8 }}>
+            <select
+              className="select"
+              value={desktopPrefs.active_game_profile_id}
+              onChange={(e) => void handleSelectGameProfile(e.target.value)}
+            >
+              {gameProfiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+            <select
+              className="select"
+              value={desktopPrefs.game_toggle_key}
+              onChange={(e) => void handleSelectToggleKey(e.target.value as GameToggleKey)}
+            >
+              <option value="F1">Toggle Key: F1</option>
+              <option value="Backquote">Toggle Key: ` (Tilde)</option>
+            </select>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <button
+              className="btn btn-secondary btn-small"
+              onClick={() => {
+                setShowKeymapEditor(true);
+                void handleCaptureEditorFrame();
+              }}
+            >
+              Open Visual Keymap Editor
+            </button>
+            {adbDevices.length > 0 && (
+              <button
+                className="btn btn-small"
+                onClick={() =>
+                  void handleStartScrcpy(adbDevices[0].serial, {
+                    maxSize: 1600,
+                    maxFps: 60,
+                    bitrateBps: 10_000_000,
+                  })
+                }
+              >
+                Launch Pro Gaming (1600p · 60 FPS)
+              </button>
+            )}
+          </div>
+          <div className="kv">
+            <span>PC Controller</span>
+            <strong>{gamepadStatus.connected ? gamepadStatus.name || "Connected" : "None detected"}</strong>
+          </div>
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={gamepadStatus.passthrough_active}
+              onChange={(e) => void handleToggleGamepadPassthrough(e.target.checked)}
+            />
+            Forward Xbox / PlayStation Controller to Android (UHID)
+          </label>
+          {gamepadStatus.last_summary && <div className="meta">{gamepadStatus.last_summary}</div>}
+        </div>
+      </section>
+
+      {showKeymapEditor && gameProfiles.length > 0 && (
+        <KeymapEditor
+          initialProfile={
+            gameProfiles.find((p) => p.id === desktopPrefs.active_game_profile_id) ??
+            gameProfiles[0]
+          }
+          backgroundUrl={editorBgUrl}
+          onCaptureFrame={() => void handleCaptureEditorFrame()}
+          onSave={(profile) => void handleSaveGameProfile(profile)}
+          onDelete={(id) => void handleDeleteGameProfile(id)}
+          onClose={() => setShowKeymapEditor(false)}
+        />
+      )}
+
+      <section className="card">
         <h2>Background &amp; Startup</h2>
         <div className="grid">
           <label className="toggle">
@@ -1024,7 +1255,7 @@ export default function App() {
         <div className="credits-row">
           <img src={mobidockWordmark} alt="MobiDock logo" className="credits-wordmark" />
           <div className="meta">
-            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.5.0"}</strong>
+            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.6.0"}</strong>
             <br />
             Developer: <strong>HasithaLWi (Hasitha Wijesinghe)</strong> · Team:{" "}
             <strong>Zentinova</strong>
@@ -1040,6 +1271,10 @@ export default function App() {
             </a>
             <br />
             100% local Wi-Fi / USB encryption — zero cloud servers, zero telemetry. MIT License.
+            <br />
+            Optional Pro Mode downloads <code>platform-tools</code> directly from Google (Android
+            SDK terms) and <code>scrcpy-server</code> v3.1 (Apache License 2.0, Copyright ©
+            Genymobile &amp; Romain Vimont).
           </div>
         </div>
       </section>

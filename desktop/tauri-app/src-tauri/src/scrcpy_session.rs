@@ -97,13 +97,24 @@ impl ScrcpyController {
             Err(_) => return false,
         };
         let packets = remote_input_to_scrcpy_packets(cmd, sw, sh);
+        self.send_raw_packets(&packets)
+    }
+
+    pub fn send_raw_packets(&self, packets: &[Vec<u8>]) -> bool {
         if packets.is_empty() {
-            return true;
+            return self.is_active();
         }
+        let control = match self.inner.lock() {
+            Ok(guard) => match guard.as_ref() {
+                Some(active) => active.control.clone(),
+                None => return false,
+            },
+            Err(_) => return false,
+        };
         if let Ok(mut guard) = control.lock() {
             if let Some(stream) = guard.as_mut() {
                 for pkt in packets {
-                    if stream.write_all(&pkt).is_err() {
+                    if stream.write_all(pkt).is_err() {
                         return false;
                     }
                 }

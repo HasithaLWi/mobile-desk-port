@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-daemon"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bridge-mirror",
  "bridge-protocol",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-mirror"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bridge-protocol",
  "openh264",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "aes-gcm",
  "bytes",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-transport"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bridge-protocol",
  "bytes",
@@ -310,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-win-native"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bridge-protocol",
  "cpal",

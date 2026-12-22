@@ -74,6 +74,185 @@ pub const HID_MOUSE_REPORT_DESC: &[u8] = &[
     0xC0, // End Collection
 ];
 
+/// Standard USB HID Gamepad report descriptor (9-byte report:
+/// LX, LY, RX, RY as i8; LT, RT as u8; 4-bit hat + 4-bit pad; 16 buttons as u16 LE).
+pub const HID_GAMEPAD_REPORT_DESC: &[u8] = &[
+    0x05, 0x01, // Usage Page (Generic Desktop)
+    0x09, 0x05, // Usage (Game Pad)
+    0xA1, 0x01, // Collection (Application)
+    // 4 analog axes (X, Y, Z, Rz): i8 -127..127
+    0x09, 0x30, //   Usage (X)
+    0x09, 0x31, //   Usage (Y)
+    0x09, 0x32, //   Usage (Z)
+    0x09, 0x35, //   Usage (Rz)
+    0x15, 0x81, //   Logical Minimum (-127)
+    0x25, 0x7F, //   Logical Maximum (127)
+    0x75, 0x08, //   Report Size (8)
+    0x95, 0x04, //   Report Count (4)
+    0x81, 0x02, //   Input (Data, Variable, Absolute)
+    // 2 analog triggers (Brake/LT, Accelerator/RT): u8 0..255
+    0x05, 0x02, //   Usage Page (Simulation Controls)
+    0x09, 0xC5, //   Usage (Brake / LT)
+    0x09, 0xC4, //   Usage (Accelerator / RT)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x26, 0xFF, 0x00, // Logical Maximum (255)
+    0x75, 0x08, //   Report Size (8)
+    0x95, 0x02, //   Report Count (2)
+    0x81, 0x02, //   Input (Data, Variable, Absolute)
+    // D-Pad hat switch (0..7, null=8) + 4-bit padding
+    0x05, 0x01, //   Usage Page (Generic Desktop)
+    0x09, 0x39, //   Usage (Hat switch)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x07, //   Logical Maximum (7)
+    0x35, 0x00, //   Physical Minimum (0)
+    0x46, 0x3B, 0x01, // Physical Maximum (315)
+    0x65, 0x14, //   Unit (Eng Rot: Angular Pos)
+    0x75, 0x04, //   Report Size (4)
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x42, //   Input (Data, Variable, Absolute, Null State)
+    0x75, 0x04, //   Report Size (4)
+    0x95, 0x01, //   Report Count (1)
+    0x81, 0x01, //   Input (Constant)
+    // 16 digital buttons (u16 LE bitmask)
+    0x05, 0x09, //   Usage Page (Button)
+    0x19, 0x01, //   Usage Minimum (Button 1)
+    0x29, 0x10, //   Usage Maximum (Button 16)
+    0x15, 0x00, //   Logical Minimum (0)
+    0x25, 0x01, //   Logical Maximum (1)
+    0x75, 0x01, //   Report Size (1)
+    0x95, 0x10, //   Report Count (16)
+    0x81, 0x02, //   Input (Data, Variable, Absolute)
+    0xC0, // End Collection
+];
+
+pub const UHID_KEYBOARD_ID: u16 = 10;
+pub const UHID_MOUSE_ID: u16 = 11;
+pub const UHID_GAMEPAD_ID: u16 = 12;
+
+/// Normalized Xbox/PS-style gamepad snapshot encoded to a 9-byte HID report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GamepadHidState {
+    pub lx: i8,
+    pub ly: i8,
+    pub rx: i8,
+    pub ry: i8,
+    pub lt: u8,
+    pub rt: u8,
+    /// `0..=7` clockwise starting North; `8` = centered (null state).
+    pub hat: u8,
+    /// Bitmask for buttons 1..=16 (A=0, B=1, X=3, Y=4, LB=6, RB=7, Back=10, Start=11, LS=13, RS=14).
+    pub buttons: u16,
+}
+
+impl GamepadHidState {
+    pub fn neutral() -> Self {
+        Self {
+            hat: 8,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn encode_gamepad_hid_report(state: &GamepadHidState) -> [u8; 9] {
+    let b = state.buttons.to_le_bytes();
+    [
+        state.lx.clamp(-127, 127) as u8,
+        state.ly.clamp(-127, 127) as u8,
+        state.rx.clamp(-127, 127) as u8,
+        state.ry.clamp(-127, 127) as u8,
+        state.lt,
+        state.rt,
+        state.hat.min(8),
+        b[0],
+        b[1],
+    ]
+}
+
+pub fn encode_keyboard_hid_report(modifiers: u8, keys: &[u8]) -> [u8; 8] {
+    let mut out = [0u8; 8];
+    out[0] = modifiers;
+    for (slot, &usage) in out[2..8].iter_mut().zip(keys.iter().take(6)) {
+        *slot = usage;
+    }
+    out
+}
+
+pub fn encode_mouse_hid_report(buttons: u8, dx: i8, dy: i8, wheel: i8) -> [u8; 4] {
+    [buttons & 0x07, dx as u8, dy as u8, wheel as u8]
+}
+
+/// Maps canonical key names (matching `winit::keyboard::KeyCode` debug names) to USB HID usage IDs.
+pub fn hid_usage_from_key_name(key: &str) -> Option<u8> {
+    if let Some(rest) = key.strip_prefix("Key") {
+        if rest.len() == 1 {
+            let ch = rest.as_bytes()[0];
+            if ch.is_ascii_uppercase() {
+                return Some(0x04 + (ch - b'A'));
+            }
+        }
+    }
+    if let Some(rest) = key.strip_prefix("Digit") {
+        if rest.len() == 1 {
+            let d = rest.as_bytes()[0];
+            return match d {
+                b'1'..=b'9' => Some(0x1E + (d - b'1')),
+                b'0' => Some(0x27),
+                _ => None,
+            };
+        }
+    }
+    match key {
+        "Enter" => Some(0x28),
+        "Escape" => Some(0x29),
+        "Backspace" => Some(0x2A),
+        "Tab" => Some(0x2B),
+        "Space" => Some(0x2C),
+        "Minus" => Some(0x2D),
+        "Equal" => Some(0x2E),
+        "BracketLeft" => Some(0x2F),
+        "BracketRight" => Some(0x30),
+        "Backslash" => Some(0x31),
+        "Semicolon" => Some(0x33),
+        "Quote" => Some(0x34),
+        "Backquote" => Some(0x35),
+        "Comma" => Some(0x36),
+        "Period" => Some(0x37),
+        "Slash" => Some(0x38),
+        "F1" => Some(0x3A),
+        "F2" => Some(0x3B),
+        "F3" => Some(0x3C),
+        "F4" => Some(0x3D),
+        "F5" => Some(0x3E),
+        "F6" => Some(0x3F),
+        "F7" => Some(0x40),
+        "F8" => Some(0x41),
+        "F9" => Some(0x42),
+        "F10" => Some(0x43),
+        "F11" => Some(0x44),
+        "F12" => Some(0x45),
+        "Delete" => Some(0x4C),
+        "ArrowRight" => Some(0x4F),
+        "ArrowLeft" => Some(0x50),
+        "ArrowDown" => Some(0x51),
+        "ArrowUp" => Some(0x52),
+        _ => None,
+    }
+}
+
+pub fn hid_modifier_bit(key: &str) -> u8 {
+    match key {
+        "ControlLeft" => 1 << 0,
+        "ShiftLeft" => 1 << 1,
+        "AltLeft" => 1 << 2,
+        "SuperLeft" => 1 << 3,
+        "ControlRight" => 1 << 4,
+        "ShiftRight" => 1 << 5,
+        "AltRight" => 1 << 6,
+        "SuperRight" => 1 << 7,
+        _ => 0,
+    }
+}
+
 /// Encodes `SC_CONTROL_MSG_TYPE_UHID_CREATE` (type 12, big-endian) matching `scrcpy 3.x`.
 pub fn encode_uhid_create(
     id: u16,
@@ -363,5 +542,35 @@ mod tests {
         assert_eq!(pkts.len(), 2);
         assert_eq!(pkts[0][0], 0);
         assert_eq!(&pkts[0][2..6], &4i32.to_be_bytes());
+    }
+
+    #[test]
+    fn gamepad_keyboard_and_mouse_hid_reports_match_descriptors() {
+        let gp = GamepadHidState {
+            lx: -127,
+            ly: 64,
+            rx: 127,
+            ry: -64,
+            lt: 200,
+            rt: 255,
+            hat: 2,
+            buttons: 0x0003,
+        };
+        let r = encode_gamepad_hid_report(&gp);
+        assert_eq!(r.len(), 9);
+        assert_eq!(r[0] as i8, -127);
+        assert_eq!(r[4], 200);
+        assert_eq!(r[5], 255);
+        assert_eq!(r[6], 2);
+        assert_eq!(u16::from_le_bytes([r[7], r[8]]), 0x0003);
+
+        assert_eq!(hid_usage_from_key_name("KeyW"), Some(0x1A));
+        assert_eq!(hid_usage_from_key_name("Space"), Some(0x2C));
+        assert_eq!(hid_modifier_bit("ShiftLeft"), 0x02);
+
+        let kbd = encode_keyboard_hid_report(0x02, &[0x04, 0x1A]);
+        assert_eq!(kbd, [0x02, 0x00, 0x04, 0x1A, 0, 0, 0, 0]);
+        let ms = encode_mouse_hid_report(0x01, -5, 10, -1);
+        assert_eq!(ms, [0x01, (-5i8) as u8, 10, (-1i8) as u8]);
     }
 }

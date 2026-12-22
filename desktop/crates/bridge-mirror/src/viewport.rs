@@ -129,6 +129,55 @@ impl Nv12Frame {
             uv_plane,
         }
     }
+
+    /// Encodes this NV12 frame (BT.709 limited-range) into a standard 24-bit BMP buffer
+    /// (zero extra dependencies; renders natively in WebView2/Chromium `<img>`).
+    pub fn to_bmp_bytes(&self) -> Vec<u8> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || self.y_plane.len() < w * h || self.uv_plane.len() < (w / 2) * (h / 2) * 2 {
+            return Vec::new();
+        }
+        let row_bytes = w * 3;
+        let row_stride = (row_bytes + 3) & !3;
+        let pixel_size = row_stride * h;
+        let file_size = 54 + pixel_size;
+        let mut out = vec![0u8; file_size];
+
+        // BITMAPFILEHEADER (14 bytes)
+        out[0] = b'B';
+        out[1] = b'M';
+        out[2..6].copy_from_slice(&(file_size as u32).to_le_bytes());
+        out[10..14].copy_from_slice(&54u32.to_le_bytes());
+
+        // BITMAPINFOHEADER (40 bytes)
+        out[14..18].copy_from_slice(&40u32.to_le_bytes());
+        out[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+        out[22..26].copy_from_slice(&(h as i32).to_le_bytes()); // positive = bottom-up
+        out[26..28].copy_from_slice(&1u16.to_le_bytes()); // planes
+        out[28..30].copy_from_slice(&24u16.to_le_bytes()); // 24 bpp
+        out[34..38].copy_from_slice(&(pixel_size as u32).to_le_bytes());
+
+        let uv_w = w / 2;
+        for y in 0..h {
+            let dst_row = 54 + (h - 1 - y) * row_stride;
+            let y_row = y * w;
+            let uv_row = (y / 2) * uv_w * 2;
+            for x in 0..w {
+                let yv = (self.y_plane[y_row + x] as f32 / 255.0 - 0.0627451).max(0.0) * 1.1643836;
+                let u = self.uv_plane[uv_row + (x / 2) * 2] as f32 / 255.0 - 0.5019608;
+                let v = self.uv_plane[uv_row + (x / 2) * 2 + 1] as f32 / 255.0 - 0.5019608;
+                let r = ((yv + 1.79274 * v).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g = ((yv - 0.21325 * u - 0.53291 * v).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b = ((yv + 2.11240 * u).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let di = dst_row + x * 3;
+                out[di] = b;
+                out[di + 1] = g;
+                out[di + 2] = r;
+            }
+        }
+        out
+    }
 }
 
 #[cfg(feature = "native-viewport")]
@@ -142,22 +191,29 @@ pub mod native {
     };
 
     use super::{fit_aspect_rect, map_point_to_video, Nv12Frame, RectF, ViewportConfig, NV12_SHADER_WGSL};
-    use crate::decoder::LiveVideoSlot;
+    use crate::{
+        decoder::LiveVideoSlot,
+        game_engine::GameInputEngine,
+        keymap::{GameToggleKey, KeymapProfile},
+    };
     use bridge_protocol::pb::{RemoteInputCommand, RemoteInputKind};
     use winit::{
         application::ApplicationHandler,
         dpi::LogicalSize,
-        event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+        event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent},
         event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-        keyboard::{Key, ModifiersState, NamedKey},
-        window::{Fullscreen, Window, WindowAttributes, WindowId},
+        keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey},
+        window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, WindowId},
     };
 
     pub type RemoteInputCallback = Arc<dyn Fn(RemoteInputCommand) + Send + Sync>;
+    pub type RawScrcpyCallback = Arc<dyn Fn(Vec<Vec<u8>>) + Send + Sync>;
 
     #[derive(Debug, Clone)]
     enum ViewportCommand {
         Show(ViewportConfig),
+        SetGameProfile(KeymapProfile),
+        SetGameToggleKey(GameToggleKey),
         #[allow(dead_code)]
         Hide,
     }
@@ -187,11 +243,46 @@ pub mod native {
                 .unwrap_or(false)
         }
 
+        pub fn set_game_profile(&self, profile: KeymapProfile) {
+            if let Ok(guard) = self.inner.lock() {
+                if let Some(handle) = guard.as_ref() {
+                    let _ = handle.proxy.send_event(ViewportCommand::SetGameProfile(profile));
+                }
+            }
+        }
+
+        pub fn set_game_toggle_key(&self, key: GameToggleKey) {
+            if let Ok(guard) = self.inner.lock() {
+                if let Some(handle) = guard.as_ref() {
+                    let _ = handle.proxy.send_event(ViewportCommand::SetGameToggleKey(key));
+                }
+            }
+        }
+
         pub fn open_or_show(
             &self,
             config: ViewportConfig,
             video_slot: LiveVideoSlot,
             on_remote_input: Option<RemoteInputCallback>,
+        ) -> Result<String, String> {
+            self.open_or_show_with_game(
+                config,
+                video_slot,
+                on_remote_input,
+                None,
+                KeymapProfile::default(),
+                GameToggleKey::default(),
+            )
+        }
+
+        pub fn open_or_show_with_game(
+            &self,
+            config: ViewportConfig,
+            video_slot: LiveVideoSlot,
+            on_remote_input: Option<RemoteInputCallback>,
+            on_game_packets: Option<RawScrcpyCallback>,
+            initial_profile: KeymapProfile,
+            toggle_key: GameToggleKey,
         ) -> Result<String, String> {
             let mut guard = self
                 .inner
@@ -199,6 +290,12 @@ pub mod native {
                 .map_err(|_| "viewport state lock poisoned".to_string())?;
 
             if let Some(handle) = guard.as_ref() {
+                let _ = handle
+                    .proxy
+                    .send_event(ViewportCommand::SetGameProfile(initial_profile));
+                let _ = handle
+                    .proxy
+                    .send_event(ViewportCommand::SetGameToggleKey(toggle_key));
                 match handle.proxy.send_event(ViewportCommand::Show(config)) {
                     Ok(()) => {
                         handle.visible.store(true, Ordering::SeqCst);
@@ -240,6 +337,9 @@ pub mod native {
                         config,
                         video_slot: Some(video_slot),
                         on_remote_input,
+                        on_game_packets,
+                        game_engine: GameInputEngine::new(initial_profile, 1600, 720),
+                        game_toggle_key: toggle_key,
                         last_seq: 0,
                         has_live_frame: false,
                         live_w: 0,
@@ -591,6 +691,9 @@ pub mod native {
         config: ViewportConfig,
         video_slot: Option<LiveVideoSlot>,
         on_remote_input: Option<RemoteInputCallback>,
+        on_game_packets: Option<RawScrcpyCallback>,
+        game_engine: GameInputEngine,
+        game_toggle_key: GameToggleKey,
         last_seq: u64,
         has_live_frame: bool,
         live_w: u32,
@@ -615,13 +718,75 @@ pub mod native {
             }
         }
 
+        fn emit_game_packets(&self, pkts: Vec<Vec<u8>>) {
+            if pkts.is_empty() {
+                return;
+            }
+            if let Some(cb) = &self.on_game_packets {
+                cb(pkts);
+            }
+        }
+
+        fn is_toggle_key(&self, code: KeyCode) -> bool {
+            match self.game_toggle_key {
+                GameToggleKey::F1 => code == KeyCode::F1,
+                GameToggleKey::Backquote => code == KeyCode::Backquote,
+            }
+        }
+
+        fn toggle_key_label(&self) -> &'static str {
+            match self.game_toggle_key {
+                GameToggleKey::F1 => "F1",
+                GameToggleKey::Backquote => "`",
+            }
+        }
+
+        fn enter_game_mode(&mut self) {
+            let pkts = self.game_engine.activate();
+            self.emit_game_packets(pkts);
+            if let Some(win) = &self.window {
+                if win.set_cursor_grab(CursorGrabMode::Locked).is_err() {
+                    let _ = win.set_cursor_grab(CursorGrabMode::Confined);
+                }
+                win.set_cursor_visible(false);
+                win.set_title(&self.current_title());
+            }
+        }
+
+        fn exit_game_mode(&mut self) {
+            if !self.game_engine.is_active() {
+                return;
+            }
+            let pkts = self.game_engine.deactivate();
+            self.emit_game_packets(pkts);
+            if let Some(win) = &self.window {
+                let _ = win.set_cursor_grab(CursorGrabMode::None);
+                win.set_cursor_visible(true);
+                win.set_title(&self.current_title());
+            }
+        }
+
         fn mapped_cursor(&self) -> Option<(f32, f32)> {
             let rect = self.renderer.as_ref()?.current_video_rect();
             map_point_to_video(self.cursor_pos.0, self.cursor_pos.1, rect)
         }
         fn current_title(&self) -> String {
+            if self.game_engine.is_active() {
+                return format!(
+                    "{} — [GAME: {}] ({} to release cursor)",
+                    self.config.title,
+                    self.game_engine.profile().name,
+                    self.toggle_key_label()
+                );
+            }
             if self.has_live_frame {
-                format!("{} ({}×{})", self.config.title, self.live_w, self.live_h)
+                format!(
+                    "{} ({}×{}) — {} for Game Mode",
+                    self.config.title,
+                    self.live_w,
+                    self.live_h,
+                    self.toggle_key_label()
+                )
             } else {
                 format!("{} — Waiting for phone stream...", self.config.title)
             }
@@ -633,6 +798,7 @@ pub mod native {
         }
 
         fn hide_window(&mut self, event_loop: &ActiveEventLoop) {
+            self.exit_game_mode();
             if let Some(win) = &self.window {
                 win.set_visible(false);
             }
@@ -708,6 +874,21 @@ pub mod native {
                         Instant::now() + self.frame_interval(),
                     ));
                 }
+                ViewportCommand::SetGameProfile(profile) => {
+                    let pkts = self.game_engine.set_profile(profile);
+                    self.emit_game_packets(pkts);
+                    if let Some(win) = &self.window {
+                        let _ = win.set_cursor_grab(CursorGrabMode::None);
+                        win.set_cursor_visible(true);
+                        win.set_title(&self.current_title());
+                    }
+                }
+                ViewportCommand::SetGameToggleKey(key) => {
+                    self.game_toggle_key = key;
+                    if let Some(win) = &self.window {
+                        win.set_title(&self.current_title());
+                    }
+                }
                 ViewportCommand::Hide => self.hide_window(event_loop),
             }
         }
@@ -743,6 +924,10 @@ pub mod native {
                         self.has_live_frame = true;
                         self.live_w = frame.width;
                         self.live_h = frame.height;
+                        self.game_engine.set_screen_size(
+                            frame.width.min(u16::MAX as u32) as u16,
+                            frame.height.min(u16::MAX as u32) as u16,
+                        );
                         renderer.upload_frame(&frame);
                         if let Some(win) = &self.window {
                             if title_changed {
@@ -780,6 +965,20 @@ pub mod native {
             ));
         }
 
+        fn device_event(
+            &mut self,
+            _event_loop: &ActiveEventLoop,
+            _device_id: DeviceId,
+            event: DeviceEvent,
+        ) {
+            if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+                if self.visible.load(Ordering::SeqCst) && self.game_engine.is_active() {
+                    let pkts = self.game_engine.handle_mouse_motion(dx as f32, dy as f32);
+                    self.emit_game_packets(pkts);
+                }
+            }
+        }
+
         fn window_event(
             &mut self,
             event_loop: &ActiveEventLoop,
@@ -788,6 +987,7 @@ pub mod native {
         ) {
             match event {
                 WindowEvent::CloseRequested => self.hide_window(event_loop),
+                WindowEvent::Focused(false) => self.exit_game_mode(),
                 WindowEvent::Resized(size) => {
                     if let Some(ref mut r) = self.renderer {
                         r.resize(size.width, size.height);
@@ -805,6 +1005,9 @@ pub mod native {
                 }
                 WindowEvent::CursorMoved { position, .. } => {
                     self.cursor_pos = (position.x as f32, position.y as f32);
+                    if self.game_engine.is_active() {
+                        return;
+                    }
                     if self.dragging
                         && self.last_move_sent.elapsed() >= Duration::from_millis(24)
                     {
@@ -820,6 +1023,19 @@ pub mod native {
                     }
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
+                    if self.game_engine.is_active() {
+                        let btn_idx = match button {
+                            MouseButton::Left => 0,
+                            MouseButton::Right => 1,
+                            MouseButton::Middle => 2,
+                            _ => return,
+                        };
+                        let pkts = self
+                            .game_engine
+                            .handle_mouse_button(btn_idx, state == ElementState::Pressed);
+                        self.emit_game_packets(pkts);
+                        return;
+                    }
                     if !self.has_live_frame {
                         return;
                     }
@@ -864,15 +1080,20 @@ pub mod native {
                     }
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
-                    if !self.has_live_frame {
-                        return;
-                    }
                     let (dx, dy) = match delta {
                         MouseScrollDelta::LineDelta(x, y) => (x, y),
                         MouseScrollDelta::PixelDelta(pos) => {
                             (pos.x as f32 / 40.0, pos.y as f32 / 40.0)
                         }
                     };
+                    if self.game_engine.is_active() {
+                        let pkts = self.game_engine.handle_mouse_wheel(dy);
+                        self.emit_game_packets(pkts);
+                        return;
+                    }
+                    if !self.has_live_frame {
+                        return;
+                    }
                     if let Some((nx, ny)) = self.mapped_cursor() {
                         self.emit_remote(RemoteInputCommand {
                             kind: RemoteInputKind::RemoteInputScroll as i32,
@@ -884,7 +1105,48 @@ pub mod native {
                         });
                     }
                 }
-                WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                WindowEvent::KeyboardInput { event, .. } => {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        if event.state == ElementState::Pressed
+                            && !event.repeat
+                            && self.is_toggle_key(code)
+                        {
+                            if self.game_engine.is_active() {
+                                self.exit_game_mode();
+                            } else {
+                                self.enter_game_mode();
+                            }
+                            return;
+                        }
+                        if self.game_engine.is_active() {
+                            if event.state == ElementState::Pressed && code == KeyCode::F11 {
+                                if let Some(win) = &self.window {
+                                    let next = if win.fullscreen().is_some() {
+                                        None
+                                    } else {
+                                        Some(Fullscreen::Borderless(None))
+                                    };
+                                    win.set_fullscreen(next);
+                                }
+                                return;
+                            }
+                            if event.state == ElementState::Pressed && code == KeyCode::Escape {
+                                self.exit_game_mode();
+                                return;
+                            }
+                            if !event.repeat {
+                                let key_name = format!("{code:?}");
+                                let pkts = self
+                                    .game_engine
+                                    .handle_key(&key_name, event.state == ElementState::Pressed);
+                                self.emit_game_packets(pkts);
+                            }
+                            return;
+                        }
+                    }
+                    if event.state != ElementState::Pressed {
+                        return;
+                    }
                     match &event.logical_key {
                         Key::Named(NamedKey::F11) => {
                             if let Some(win) = &self.window {
@@ -999,6 +1261,9 @@ pub mod native {
             config,
             video_slot,
             on_remote_input: None,
+            on_game_packets: None,
+            game_engine: GameInputEngine::new(KeymapProfile::default(), 1600, 720),
+            game_toggle_key: GameToggleKey::default(),
             last_seq: 0,
             has_live_frame: false,
             live_w: 0,
