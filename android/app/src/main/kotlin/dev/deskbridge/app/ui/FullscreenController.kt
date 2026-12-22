@@ -90,6 +90,7 @@ data class FullscreenLayoutConfig(
     val dragLock: Boolean = false,
     val pcInputMode: PcScreenInputMode = PcScreenInputMode.TOUCH,
     val pcScaleMode: DesktopScaleMode = DesktopScaleMode.FIT,
+    val pcAudioEnabled: Boolean = true,
 )
 
 object FullscreenPrefs {
@@ -119,6 +120,7 @@ object FullscreenPrefs {
             dragLock = sp.getBoolean("dragLock", false),
             pcInputMode = pcInputMode,
             pcScaleMode = pcScaleMode,
+            pcAudioEnabled = sp.getBoolean("pcAudioEnabled", true),
         )
     }
 
@@ -136,6 +138,7 @@ object FullscreenPrefs {
             .putBoolean("dragLock", cfg.dragLock)
             .putString("pcInputMode", cfg.pcInputMode.name)
             .putString("pcScaleMode", cfg.pcScaleMode.name)
+            .putBoolean("pcAudioEnabled", cfg.pcAudioEnabled)
             .apply()
     }
 
@@ -211,6 +214,7 @@ fun FullscreenControllerOverlay(
     onConfigChange: (FullscreenLayoutConfig) -> Unit,
     onToggleLandscape: () -> Unit,
     onSetDesktopStream: (Boolean) -> Unit,
+    onSetPcAudio: (Boolean) -> Unit = {},
     onInputPacket: (InputPacket) -> Unit,
     onTapKey: (UInt) -> Unit,
     onTapChar: (Char) -> Unit,
@@ -687,6 +691,21 @@ fun FullscreenControllerOverlay(
                                     hudInteractTick += 1
                                 },
                                 label = { Text(config.pcScaleMode.label, fontSize = 11.sp) },
+                            )
+                            FilterChip(
+                                selected = config.pcAudioEnabled,
+                                onClick = {
+                                    val nextAudio = !config.pcAudioEnabled
+                                    onConfigChange(config.copy(pcAudioEnabled = nextAudio))
+                                    onSetPcAudio(nextAudio)
+                                    hudInteractTick += 1
+                                },
+                                label = {
+                                    Text(
+                                        if (config.pcAudioEnabled) "PC Audio: ON" else "PC Audio: OFF",
+                                        fontSize = 11.sp,
+                                    )
+                                },
                             )
                         }
                         if (config.showTouchpad || config.pcInputMode == PcScreenInputMode.TRACKPAD) {

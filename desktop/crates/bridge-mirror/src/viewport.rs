@@ -725,9 +725,21 @@ pub mod native {
                 if let Some((seq, frame)) = maybe_next {
                     if seq != self.last_seq {
                         self.last_seq = seq;
-                        let title_changed = !self.has_live_frame
-                            || self.live_w != frame.width
-                            || self.live_h != frame.height;
+                        let prev_w = self.live_w;
+                        let prev_h = self.live_h;
+                        let had_frame = self.has_live_frame;
+                        let title_changed = !had_frame
+                            || prev_w != frame.width
+                            || prev_h != frame.height;
+                        let prev_aspect = if prev_h > 0 {
+                            prev_w as f32 / prev_h as f32
+                        } else {
+                            1.0
+                        };
+                        let next_aspect = frame.width as f32 / frame.height.max(1) as f32;
+                        let aspect_flipped = !had_frame
+                            || (prev_w > prev_h) != (frame.width > frame.height)
+                            || (next_aspect / prev_aspect - 1.0).abs() > 0.12;
                         self.has_live_frame = true;
                         self.live_w = frame.width;
                         self.live_h = frame.height;
@@ -735,6 +747,28 @@ pub mod native {
                         if let Some(win) = &self.window {
                             if title_changed {
                                 win.set_title(&self.current_title());
+                            }
+                            if aspect_flipped
+                                && win.fullscreen().is_none()
+                                && !win.is_maximized()
+                                && frame.width > 0
+                                && frame.height > 0
+                            {
+                                let (target_w, target_h) = if frame.width > frame.height {
+                                    // Landscape phone (e.g. YouTube/game): resize wide & crisp.
+                                    let w = 960.0f32;
+                                    let h = (w / next_aspect).clamp(360.0, 760.0);
+                                    ((h * next_aspect).clamp(640.0, 1280.0), h)
+                                } else {
+                                    // Portrait phone: fit comfortably vertically.
+                                    let h = 900.0f32;
+                                    let w = (h * next_aspect).clamp(360.0, 720.0);
+                                    (w, (w / next_aspect).clamp(640.0, 960.0))
+                                };
+                                let _ = win.request_inner_size(LogicalSize::new(
+                                    target_w.round() as u32,
+                                    target_h.round() as u32,
+                                ));
                             }
                             win.request_redraw();
                         }

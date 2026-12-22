@@ -44,6 +44,10 @@ interface DesktopPrefs {
   start_with_windows: boolean;
   inject_input: boolean;
   sync_clipboard: boolean;
+  play_phone_audio: boolean;
+  phone_audio_volume: number;
+  mic_output_device: string | null;
+  send_pc_audio: boolean;
 }
 
 const DEFAULT_PREFS: DesktopPrefs = {
@@ -54,7 +58,17 @@ const DEFAULT_PREFS: DesktopPrefs = {
   start_with_windows: false,
   inject_input: true,
   sync_clipboard: true,
+  play_phone_audio: true,
+  phone_audio_volume: 1.0,
+  mic_output_device: null,
+  send_pc_audio: true,
 };
+
+interface AudioOutputDeviceInfo {
+  name: string;
+  is_default: boolean;
+  is_virtual_hint: boolean;
+}
 
 interface MonitorInfo {
   index: number;
@@ -96,6 +110,12 @@ interface BridgeSnapshot {
   last_video_error: string | null;
   last_video_resolution: string | null;
   audio_frames_received: number;
+  phone_audio_frames: number;
+  pc_audio_frames_sent: number;
+  pc_audio_active: boolean;
+  phone_audio_device: string | null;
+  mic_audio_device: string | null;
+  last_audio_error: string | null;
   audio_samples_buffered: number;
   clipboard_events_received: number;
   last_clipboard_preview: string | null;
@@ -113,7 +133,7 @@ interface BridgeSnapshot {
 }
 
 const FALLBACK_SNAPSHOT: BridgeSnapshot = {
-  version: "0.4.3",
+  version: "0.5.0",
   listening: false,
   host_ips: ["192.168.1.100"],
   selected_ip: "192.168.1.100",
@@ -146,6 +166,12 @@ const FALLBACK_SNAPSHOT: BridgeSnapshot = {
   last_video_error: null,
   last_video_resolution: null,
   audio_frames_received: 0,
+  phone_audio_frames: 0,
+  pc_audio_frames_sent: 0,
+  pc_audio_active: false,
+  phone_audio_device: null,
+  mic_audio_device: null,
+  last_audio_error: null,
   audio_samples_buffered: 0,
   clipboard_events_received: 0,
   last_clipboard_preview: null,
@@ -196,6 +222,7 @@ export default function App() {
   const [adbPairCode, setAdbPairCode] = useState("");
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [desktopPrefs, setDesktopPrefs] = useState<DesktopPrefs>(DEFAULT_PREFS);
+  const [audioDevices, setAudioDevices] = useState<AudioOutputDeviceInfo[]>([]);
   const [statusMessage, setStatusMessage] = useState<string>(
     "Ready. Click Start Listening, then scan the QR code from MobiDock on your phone.",
   );
@@ -234,6 +261,9 @@ export default function App() {
     void refreshSnapshot();
     void invoke<MonitorInfo[]>("list_pc_monitors")
       .then((list) => setMonitors(list))
+      .catch(() => {});
+    void invoke<AudioOutputDeviceInfo[]>("list_audio_output_devices")
+      .then((list) => setAudioDevices(list))
       .catch(() => {});
     void invoke<AdbEnvStatus>("check_adb_status")
       .then((env) => setAdbEnv(env))
@@ -527,7 +557,7 @@ export default function App() {
           <div className="brand">
             <h1>
               MobiDock MobileDesk Bridge
-              <span className="version-pill">v{snapshot.version || "0.4.3"}</span>
+              <span className="version-pill">v{snapshot.version || "0.5.0"}</span>
             </h1>
             <p>Private local bridge between your Android phone and Windows PC</p>
           </div>
@@ -663,9 +693,64 @@ export default function App() {
             </div>
           )}
           <div className="kv">
-            <span>Microphone Audio</span>
-            <strong>{snapshot.audio_frames_received} chunks</strong>
+            <span>Phone / Mic Audio</span>
+            <strong>
+              {snapshot.phone_audio_frames} media ·{" "}
+              {Math.max(0, snapshot.audio_frames_received - snapshot.phone_audio_frames)} mic
+            </strong>
           </div>
+          <div className="kv">
+            <span>PC Audio Sent</span>
+            <strong>
+              {snapshot.pc_audio_frames_sent} chunks
+              {snapshot.pc_audio_active ? " (Live)" : ""}
+            </strong>
+          </div>
+          {snapshot.last_audio_error && (
+            <div className="note-box">Audio: {snapshot.last_audio_error}</div>
+          )}
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={desktopPrefs.play_phone_audio}
+              onChange={(e) => void updateDesktopPref({ play_phone_audio: e.target.checked })}
+            />
+            Play Phone Media Audio on PC Speakers
+          </label>
+          <div className="kv">
+            <span>Phone Audio Volume</span>
+            <strong>{Math.round(desktopPrefs.phone_audio_volume * 100)}%</strong>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={1.5}
+            step={0.05}
+            value={desktopPrefs.phone_audio_volume}
+            onChange={(e) =>
+              void updateDesktopPref({ phone_audio_volume: Number(e.target.value) })
+            }
+          />
+          <label className="meta" style={{ marginTop: 4 }}>
+            Mic Routing Target (prevents speaker feedback)
+          </label>
+          <select
+            className="select"
+            value={desktopPrefs.mic_output_device ?? ""}
+            onChange={(e) =>
+              void updateDesktopPref({
+                mic_output_device: e.target.value ? e.target.value : null,
+              })
+            }
+          >
+            <option value="">Auto Virtual Cable (Off if none)</option>
+            {audioDevices.map((d) => (
+              <option key={d.name} value={d.name}>
+                {d.name}
+                {d.is_virtual_hint ? " (Virtual Cable)" : d.is_default ? " (Default)" : ""}
+              </option>
+            ))}
+          </select>
           <div className="kv">
             <span>Motion Sensors</span>
             <strong>{snapshot.sensor_packets_received} samples</strong>
@@ -740,6 +825,14 @@ export default function App() {
               <option value={1280}>720p · 30 FPS (3 Mbps)</option>
               <option value={960}>540p · 20 FPS (1.5 Mbps)</option>
             </select>
+            <label className="toggle">
+              <input
+                type="checkbox"
+                checked={desktopPrefs.send_pc_audio}
+                onChange={(e) => void updateDesktopPref({ send_pc_audio: e.target.checked })}
+              />
+              Include PC Audio (System Sound)
+            </label>
             <button
               className={`btn ${snapshot.desktop_stream_active ? "btn-green" : "btn-secondary"}`}
               onClick={() => void handleToggleDesktopStream()}
@@ -931,7 +1024,7 @@ export default function App() {
         <div className="credits-row">
           <img src={mobidockWordmark} alt="MobiDock logo" className="credits-wordmark" />
           <div className="meta">
-            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.4.3"}</strong>
+            <strong>MobiDock MobileDesk Bridge v{snapshot.version || "0.5.0"}</strong>
             <br />
             Developer: <strong>HasithaLWi (Hasitha Wijesinghe)</strong> · Team:{" "}
             <strong>Zentinova</strong>

@@ -268,6 +268,14 @@ private fun MobiDockApp(
             },
             onSetDesktopStream = { enabled ->
                 BridgeSessionManager.requestDesktopStream(enabled)
+                if (enabled) {
+                    BridgeSessionManager.requestPcAudioStream(fsConfig.pcAudioEnabled)
+                } else {
+                    BridgeSessionManager.requestPcAudioStream(false)
+                }
+            },
+            onSetPcAudio = { enabled ->
+                BridgeSessionManager.requestPcAudioStream(enabled)
             },
             onInputPacket = { pkt -> BridgeSessionManager.sendInput(pkt) },
             onTapKey = { vk -> BridgeSessionManager.tapKey(vk) },
@@ -276,6 +284,7 @@ private fun MobiDockApp(
                 if (sessionState.desktopStreamActive) {
                     BridgeSessionManager.requestDesktopStream(false)
                 }
+                BridgeSessionManager.requestPcAudioStream(false)
                 fullscreenActive = false
                 onSetImmersive(false)
                 onSetLandscape(false)
@@ -300,6 +309,7 @@ private fun MobiDockApp(
 
     var trustedPeer by remember { mutableStateOf(TrustedPeerStore.load(context)) }
     var streamQuality by remember { mutableStateOf(StreamQualityPrefs.load(context)) }
+    var includePhoneAudio by remember { mutableStateOf(StreamQualityPrefs.loadIncludePhoneAudio(context)) }
     var autoTried by remember { mutableStateOf(false) }
 
     var hostIp by remember { mutableStateOf(trustedPeer?.lastIp ?: "192.168.8.100") }
@@ -320,6 +330,7 @@ private fun MobiDockApp(
                 val svcIntent = Intent(context, ScreenShareService::class.java).apply {
                     putExtra(ScreenShareService.EXTRA_RESULT_CODE, result.resultCode)
                     putExtra(ScreenShareService.EXTRA_RESULT_DATA, result.data)
+                    putExtra(ScreenShareService.EXTRA_INCLUDE_AUDIO, includePhoneAudio)
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(svcIntent)
@@ -334,6 +345,20 @@ private fun MobiDockApp(
             }
         } else {
             localStatus = "Screen sharing permission cancelled."
+        }
+    }
+
+    val screenAudioPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {
+        // Proceed with MediaProjection prompt regardless; audio skips gracefully if declined.
+        runCatching {
+            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            screenShareLauncher.launch(mpm.createScreenCaptureIntent())
+        }.onFailure { err ->
+            val msg = "Unable to open screen share prompt: ${err.message}"
+            CrashLogStore.recordError("ScreenShare", msg, err)
+            localStatus = msg
         }
     }
 
@@ -590,7 +615,9 @@ private fun MobiDockApp(
                         Text("Screen, Camera & Tools", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text("Screen Quality", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             StreamQuality.entries.forEach { q ->
@@ -605,6 +632,33 @@ private fun MobiDockApp(
                                 )
                             }
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilterChip(
+                                selected = includePhoneAudio,
+                                onClick = {
+                                    val next = !includePhoneAudio
+                                    includePhoneAudio = next
+                                    StreamQualityPrefs.saveIncludePhoneAudio(context, next)
+                                    if (sessionState.screenShareActive) {
+                                        val updateIntent = Intent(context, ScreenShareService::class.java).apply {
+                                            action = ScreenShareService.ACTION_SET_AUDIO
+                                            putExtra(ScreenShareService.EXTRA_INCLUDE_AUDIO, next)
+                                        }
+                                        runCatching { context.startService(updateIntent) }
+                                    }
+                                },
+                                label = {
+                                    Text(
+                                        if (includePhoneAudio) "Include Phone Audio: ON" else "Include Phone Audio: OFF",
+                                        fontSize = 11.sp,
+                                    )
+                                },
+                            )
+                        }
                         Button(
                             modifier = Modifier.fillMaxWidth(),
                             colors = ButtonDefaults.buttonColors(containerColor = cs.secondary, contentColor = cs.onSecondary),
@@ -613,6 +667,15 @@ private fun MobiDockApp(
                                     runCatching { context.stopService(Intent(context, ScreenShareService::class.java)) }
                                 } else if (!sessionState.connected) {
                                     localStatus = "Connect to your PC before sharing your screen."
+                                } else if (
+                                    includePhoneAudio &&
+                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                    ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO,
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                ) {
+                                    runCatching { screenAudioPermLauncher.launch(Manifest.permission.RECORD_AUDIO) }
                                 } else {
                                     runCatching {
                                         val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -800,6 +863,7 @@ private fun MobiDockApp(
                                 onSetLandscape(fsConfig.lockLandscape)
                                 if (fsConfig.showDesktopScreen) {
                                     BridgeSessionManager.requestDesktopStream(true)
+                                    BridgeSessionManager.requestPcAudioStream(fsConfig.pcAudioEnabled)
                                 }
                             },
                         ) { Text("Fullscreen") }

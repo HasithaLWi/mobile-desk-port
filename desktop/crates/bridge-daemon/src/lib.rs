@@ -31,6 +31,7 @@ use bridge_transport::{
     read_frame, write_frame, ConnectionKind, DEFAULT_CONTROL_PORT, DEFAULT_UDP_PORT, UDP_AAD,
 };
 use bridge_win_native::{
+    audio_io::{find_default_virtual_mic_name, AudioOutputPlayer, SystemAudioLoopback},
     av::{AudioJitterBuffer, SharedVideoPublisher},
     capture::{new_captured_frame_slot, DesktopCapturer},
     default_clipboard_port, default_input_injector,
@@ -57,6 +58,7 @@ pub struct DaemonConfig {
     pub sync_clipboard: bool,
     pub receive_dir: Option<PathBuf>,
     pub identity_path: Option<PathBuf>,
+    pub audio_enabled: bool,
 }
 
 impl Default for DaemonConfig {
@@ -74,6 +76,7 @@ impl Default for DaemonConfig {
             sync_clipboard: false,
             receive_dir: None,
             identity_path: None,
+            audio_enabled: false,
         }
     }
 }
@@ -128,6 +131,25 @@ impl Default for DesktopStreamControl {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioSettings {
+    pub play_phone_audio: bool,
+    pub phone_audio_volume: f32,
+    pub mic_output_device: Option<String>,
+    pub send_pc_audio: bool,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            play_phone_audio: true,
+            phone_audio_volume: 1.0,
+            mic_output_device: None,
+            send_pc_audio: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BridgeSnapshot {
     pub version: String,
@@ -162,6 +184,12 @@ pub struct BridgeSnapshot {
     pub last_video_error: Option<String>,
     pub last_video_resolution: Option<String>,
     pub audio_frames_received: u64,
+    pub phone_audio_frames: u64,
+    pub pc_audio_frames_sent: u64,
+    pub pc_audio_active: bool,
+    pub phone_audio_device: Option<String>,
+    pub mic_audio_device: Option<String>,
+    pub last_audio_error: Option<String>,
     pub audio_samples_buffered: usize,
     pub clipboard_events_received: u64,
     pub last_clipboard_preview: Option<String>,
@@ -298,6 +326,7 @@ pub struct BridgeDaemon {
     desktop_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<DesktopStreamControl>>>,
     out_file_tx: mpsc::UnboundedSender<PathBuf>,
     out_file_rx: tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<PathBuf>>>,
+    audio_settings_tx: tokio::sync::watch::Sender<AudioSettings>,
 }
 
 impl BridgeDaemon {
@@ -312,6 +341,8 @@ impl BridgeDaemon {
         let (remote_input_tx, remote_input_rx) = mpsc::unbounded_channel();
         let (desktop_tx, desktop_rx) = mpsc::unbounded_channel();
         let (out_file_tx, out_file_rx) = mpsc::unbounded_channel();
+        let (audio_settings_tx, _audio_settings_rx) =
+            tokio::sync::watch::channel(AudioSettings::default());
         let identity = Arc::new(load_or_generate_identity(config.identity_path.as_deref()));
         let host_ips = list_local_ipv4s();
         let selected_ip = host_ips
@@ -356,7 +387,12 @@ impl BridgeDaemon {
             desktop_rx: tokio::sync::Mutex::new(Some(desktop_rx)),
             out_file_tx,
             out_file_rx: tokio::sync::Mutex::new(Some(out_file_rx)),
+            audio_settings_tx,
         }
+    }
+
+    pub fn set_audio_settings(&self, settings: AudioSettings) {
+        let _ = self.audio_settings_tx.send(settings);
     }
 
     pub fn video_slot(&self) -> LiveVideoSlot {
@@ -753,6 +789,15 @@ impl BridgeDaemon {
             })
             .ok();
         let mut audio_jitter = AudioJitterBuffer::new(48_000, 1, 60);
+        let mut audio_settings_rx = self.audio_settings_tx.subscribe();
+        let mut audio_cfg = audio_settings_rx.borrow().clone();
+        let mut phone_speaker_player: Option<AudioOutputPlayer> = None;
+        let mut phone_mic_player: Option<AudioOutputPlayer> = None;
+        let mut phone_mic_target: Option<String> = None;
+        let mut pc_audio_requested = audio_cfg.send_pc_audio;
+        let mut pc_loopback: Option<SystemAudioLoopback> = None;
+        let mut pc_audio_rx: Option<mpsc::Receiver<Vec<u8>>> = None;
+        let mut pc_audio_out_seq = 0u32;
         let mut last_clip_seq = clipboard.sequence_number();
         let mut last_written_clip: Option<String> = None;
         let mut clip_tick = tokio::time::interval(Duration::from_millis(400));
@@ -854,6 +899,33 @@ impl BridgeDaemon {
                                                     snap.last_error = Some(err);
                                                 }
                                             }
+                                            if self.config.audio_enabled && pc_audio_requested && pc_loopback.is_none() {
+                                                match SystemAudioLoopback::start() {
+                                                    Ok((lb, std_rx)) => {
+                                                        let (atx, arx) = mpsc::channel::<Vec<u8>>(16);
+                                                        std::thread::Builder::new()
+                                                            .name("mobidock-pc-audio".into())
+                                                            .spawn(move || {
+                                                                while let Ok(pkt) = std_rx.recv() {
+                                                                    if atx.blocking_send(pkt).is_err() {
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            })
+                                                            .ok();
+                                                        pc_loopback = Some(lb);
+                                                        pc_audio_rx = Some(arx);
+                                                        let mut snap = self.snapshot.write().await;
+                                                        snap.pc_audio_active = true;
+                                                        snap.last_audio_error = None;
+                                                    }
+                                                    Err(err) => {
+                                                        let mut snap = self.snapshot.write().await;
+                                                        snap.pc_audio_active = false;
+                                                        snap.last_audio_error = Some(err);
+                                                    }
+                                                }
+                                            }
                                         }
                                         Some(CmdPayload::StopStream(kind))
                                             if kind == StreamKind::PcDesktop as i32 =>
@@ -861,7 +933,51 @@ impl BridgeDaemon {
                                             desktop_cfg.enabled = false;
                                             desktop_capturer = None;
                                             desktop_encoder = None;
-                                            self.snapshot.write().await.desktop_stream_active = false;
+                                            pc_loopback = None;
+                                            pc_audio_rx = None;
+                                            let mut snap = self.snapshot.write().await;
+                                            snap.desktop_stream_active = false;
+                                            snap.pc_audio_active = false;
+                                        }
+                                        Some(CmdPayload::StartStream(sc))
+                                            if sc.kind == StreamKind::SystemAudio as i32 =>
+                                        {
+                                            pc_audio_requested = true;
+                                            if self.config.audio_enabled && pc_loopback.is_none() {
+                                                match SystemAudioLoopback::start() {
+                                                    Ok((lb, std_rx)) => {
+                                                        let (atx, arx) = mpsc::channel::<Vec<u8>>(16);
+                                                        std::thread::Builder::new()
+                                                            .name("mobidock-pc-audio".into())
+                                                            .spawn(move || {
+                                                                while let Ok(pkt) = std_rx.recv() {
+                                                                    if atx.blocking_send(pkt).is_err() {
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            })
+                                                            .ok();
+                                                        pc_loopback = Some(lb);
+                                                        pc_audio_rx = Some(arx);
+                                                        let mut snap = self.snapshot.write().await;
+                                                        snap.pc_audio_active = true;
+                                                        snap.last_audio_error = None;
+                                                    }
+                                                    Err(err) => {
+                                                        let mut snap = self.snapshot.write().await;
+                                                        snap.pc_audio_active = false;
+                                                        snap.last_audio_error = Some(err);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some(CmdPayload::StopStream(kind))
+                                            if kind == StreamKind::SystemAudio as i32 =>
+                                        {
+                                            pc_audio_requested = false;
+                                            pc_loopback = None;
+                                            pc_audio_rx = None;
+                                            self.snapshot.write().await.pc_audio_active = false;
                                         }
                                         _ => {}
                                     }
@@ -1080,13 +1196,83 @@ impl BridgeDaemon {
                             let _ = vid_tx.try_send(frame.payload.to_vec());
                         }
                         Channel::Audio => {
+                            let stream_id = frame.header.stream_id;
                             let mut snap = self.snapshot.write().await;
                             snap.audio_frames_received += 1;
+                            if stream_id == 3 {
+                                snap.phone_audio_frames += 1;
+                            }
                             if frame.payload.len() > AUDIO_HEADER_LEN {
                                 if let Ok(hdr) = AudioFrameHeader::decode(&frame.payload) {
                                     if hdr.codec == AudioCodec::Pcm16Le {
-                                        audio_jitter.push_pcm16_le(&frame.payload[AUDIO_HEADER_LEN..]);
-                                        snap.audio_samples_buffered = audio_jitter.buffered_samples();
+                                        let pcm = &frame.payload[AUDIO_HEADER_LEN..];
+                                        if stream_id == 3 {
+                                            // Phone media/system audio -> PC speakers (default ON when audio_enabled).
+                                            if self.config.audio_enabled && audio_cfg.play_phone_audio {
+                                                let ch = hdr.channels.clamp(1, 2);
+                                                let sr = hdr.sample_rate_hz.max(8_000) as u32;
+                                                let need_new = phone_speaker_player
+                                                    .as_ref()
+                                                    .map(|p| !p.matches_format(sr, ch))
+                                                    .unwrap_or(true);
+                                                if need_new {
+                                                    match AudioOutputPlayer::start(None, sr, ch, 80) {
+                                                        Ok(player) => {
+                                                            player.set_volume(audio_cfg.phone_audio_volume);
+                                                            snap.phone_audio_device = Some(player.device_name.clone());
+                                                            snap.last_audio_error = None;
+                                                            phone_speaker_player = Some(player);
+                                                        }
+                                                        Err(err) => {
+                                                            snap.last_audio_error = Some(err);
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(ref player) = phone_speaker_player {
+                                                    player.set_muted(false);
+                                                    player.set_volume(audio_cfg.phone_audio_volume);
+                                                    snap.audio_samples_buffered = player.push_pcm16_le(pcm);
+                                                }
+                                            }
+                                        } else {
+                                            // Phone mic -> selected device or auto virtual mic cable (never speakers unless explicitly picked).
+                                            audio_jitter.push_pcm16_le(pcm);
+                                            snap.audio_samples_buffered = audio_jitter.buffered_samples();
+                                            if self.config.audio_enabled {
+                                                let target_opt = audio_cfg
+                                                    .mic_output_device
+                                                    .clone()
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .or_else(find_default_virtual_mic_name);
+                                                if let Some(target_name) = target_opt {
+                                                    let ch = hdr.channels.clamp(1, 2);
+                                                    let sr = hdr.sample_rate_hz.max(8_000) as u32;
+                                                    let need_new = phone_mic_target.as_deref() != Some(target_name.as_str())
+                                                        || phone_mic_player
+                                                            .as_ref()
+                                                            .map(|p| !p.matches_format(sr, ch))
+                                                            .unwrap_or(true);
+                                                    if need_new {
+                                                        match AudioOutputPlayer::start(Some(&target_name), sr, ch, 60) {
+                                                            Ok(player) => {
+                                                                snap.mic_audio_device = Some(player.device_name.clone());
+                                                                phone_mic_target = Some(target_name);
+                                                                phone_mic_player = Some(player);
+                                                            }
+                                                            Err(err) => {
+                                                                snap.last_audio_error = Some(err);
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Some(ref player) = phone_mic_player {
+                                                        let _ = player.push_pcm16_le(pcm);
+                                                    }
+                                                } else {
+                                                    phone_mic_player = None;
+                                                    phone_mic_target = None;
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1231,6 +1417,80 @@ impl BridgeDaemon {
                         }
                     }
                 }
+                Ok(()) = audio_settings_rx.changed() => {
+                    audio_cfg = audio_settings_rx.borrow().clone();
+                    pc_audio_requested = audio_cfg.send_pc_audio;
+                    if let Some(ref player) = phone_speaker_player {
+                        player.set_muted(!audio_cfg.play_phone_audio);
+                        player.set_volume(audio_cfg.phone_audio_volume);
+                    }
+                    if !audio_cfg.play_phone_audio {
+                        phone_speaker_player = None;
+                    }
+                    if audio_cfg.mic_output_device.as_deref() != phone_mic_target.as_deref() {
+                        phone_mic_player = None;
+                        phone_mic_target = None;
+                    }
+                    let want_loopback = self.config.audio_enabled && desktop_cfg.enabled && pc_audio_requested;
+                    if want_loopback && pc_loopback.is_none() {
+                        match SystemAudioLoopback::start() {
+                            Ok((lb, std_rx)) => {
+                                let (atx, arx) = mpsc::channel::<Vec<u8>>(16);
+                                std::thread::Builder::new()
+                                    .name("mobidock-pc-audio".into())
+                                    .spawn(move || {
+                                        while let Ok(pkt) = std_rx.recv() {
+                                            if atx.blocking_send(pkt).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    })
+                                    .ok();
+                                pc_loopback = Some(lb);
+                                pc_audio_rx = Some(arx);
+                                let mut snap = self.snapshot.write().await;
+                                snap.pc_audio_active = true;
+                                snap.last_audio_error = None;
+                            }
+                            Err(err) => {
+                                let mut snap = self.snapshot.write().await;
+                                snap.pc_audio_active = false;
+                                snap.last_audio_error = Some(err);
+                            }
+                        }
+                    } else if !want_loopback {
+                        pc_loopback = None;
+                        pc_audio_rx = None;
+                        self.snapshot.write().await.pc_audio_active = false;
+                    }
+                }
+                Some(pcm_chunk) = async {
+                    match pc_audio_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    let pts_us = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_micros() as u64)
+                        .unwrap_or(0);
+                    let hdr = AudioFrameHeader {
+                        codec: AudioCodec::Pcm16Le,
+                        channels: 2,
+                        sample_rate_hz: 48_000,
+                        pts_us,
+                    };
+                    let mut payload = Vec::with_capacity(AUDIO_HEADER_LEN + pcm_chunk.len());
+                    payload.extend_from_slice(&hdr.encode());
+                    payload.extend_from_slice(&pcm_chunk);
+                    pc_audio_out_seq = pc_audio_out_seq.wrapping_add(1);
+                    if let Ok(frame) = Frame::new(Channel::Audio, 3, pc_audio_out_seq, payload) {
+                        if let Err(e) = write_frame(&mut stream, &frame).await {
+                            break format!("connection lost ({e})");
+                        }
+                        self.snapshot.write().await.pc_audio_frames_sent += 1;
+                    }
+                }
                 Some(next_cfg) = async {
                     match desktop_rx.as_mut() {
                         Some(rx) => rx.recv().await,
@@ -1260,8 +1520,39 @@ impl BridgeDaemon {
                                 snap.last_error = Some(err);
                             }
                         }
+                        if self.config.audio_enabled && pc_audio_requested && pc_loopback.is_none() {
+                            match SystemAudioLoopback::start() {
+                                Ok((lb, std_rx)) => {
+                                    let (atx, arx) = mpsc::channel::<Vec<u8>>(16);
+                                    std::thread::Builder::new()
+                                        .name("mobidock-pc-audio".into())
+                                        .spawn(move || {
+                                            while let Ok(pkt) = std_rx.recv() {
+                                                if atx.blocking_send(pkt).is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        })
+                                        .ok();
+                                    pc_loopback = Some(lb);
+                                    pc_audio_rx = Some(arx);
+                                    let mut snap = self.snapshot.write().await;
+                                    snap.pc_audio_active = true;
+                                    snap.last_audio_error = None;
+                                }
+                                Err(err) => {
+                                    let mut snap = self.snapshot.write().await;
+                                    snap.pc_audio_active = false;
+                                    snap.last_audio_error = Some(err);
+                                }
+                            }
+                        }
                     } else {
-                        self.snapshot.write().await.desktop_stream_active = false;
+                        pc_loopback = None;
+                        pc_audio_rx = None;
+                        let mut snap = self.snapshot.write().await;
+                        snap.desktop_stream_active = false;
+                        snap.pc_audio_active = false;
                     }
                 }
                 Some(out_path) = async {
@@ -1383,12 +1674,20 @@ impl BridgeDaemon {
             }
         };
 
+        drop(pc_loopback);
+        drop(pc_audio_rx);
+        drop(phone_speaker_player);
+        drop(phone_mic_player);
         drop(desktop_capturer);
         drop(vid_tx);
         if let Some(handle) = vid_worker {
             let _ = handle.join();
         }
-        self.snapshot.write().await.desktop_stream_active = false;
+        {
+            let mut snap = self.snapshot.write().await;
+            snap.desktop_stream_active = false;
+            snap.pc_audio_active = false;
+        }
         if let Some(leftover) = active_transfer.take() {
             leftover.abort();
         }
@@ -1405,7 +1704,7 @@ mod tests {
     async fn daemon_initializes_snapshot_and_keymap() {
         let daemon = BridgeDaemon::new(DaemonConfig::default());
         let snap = daemon.snapshot().await;
-        assert_eq!(snap.version, "0.4.3");
+        assert_eq!(snap.version, "0.5.0");
         assert_eq!(snap.control_port, DEFAULT_CONTROL_PORT);
         assert_eq!(snap.active_keymap, "Default Touch + Keyboard");
         assert!(snap.pairing_uri.starts_with("deskbridge://pair?"));

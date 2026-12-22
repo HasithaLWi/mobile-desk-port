@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use bridge_protocol::InputPacket;
 use thiserror::Error;
 
+pub mod audio_io;
 pub mod av;
 pub mod capture;
 

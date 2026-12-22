@@ -4,6 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -14,6 +17,8 @@ import dev.deskbridge.app.media.MicStreamer
 import dev.deskbridge.app.media.SensorStreamer
 import dev.deskbridge.app.service.RemoteControlBridge
 import dev.deskbridge.app.util.CrashLogStore
+import dev.deskbridge.protocol.AudioCodec
+import dev.deskbridge.protocol.AudioFrameHeader
 import dev.deskbridge.protocol.BridgeClient
 import dev.deskbridge.protocol.Channel
 import dev.deskbridge.protocol.DeviceIdentity
@@ -98,7 +103,12 @@ object BridgeSessionManager {
     private var videoQueue = CoroutineChannel<ByteArray>(capacity = 32, onBufferOverflow = BufferOverflow.SUSPEND)
     @Volatile
     private var videoAwaitingKeyframe = false
-    private var audioQueue = CoroutineChannel<ByteArray>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private var audioQueue = CoroutineChannel<Pair<Int, ByteArray>>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    @Volatile
+    private var pcAudioEnabled: Boolean = true
+    private var pcAudioTrack: AudioTrack? = null
+    private var pcAudioRate: Int = 0
+    private var pcAudioChannels: Int = 0
     private val udpQueueLock = Any()
     private val udpPending = ArrayDeque<Pair<Channel, InputPacket>>()
     private var udpSignal = CoroutineChannel<Unit>(capacity = CoroutineChannel.CONFLATED)
@@ -268,6 +278,7 @@ object BridgeSessionManager {
         stopWebcam()
         stopMic()
         stopSensors()
+        releasePcAudioTrack()
         runCatching { client?.close() }
         client = null
     }
@@ -275,7 +286,7 @@ object BridgeSessionManager {
     private fun startSessionWorkers(active: BridgeClient) {
         videoQueue = CoroutineChannel(capacity = 32, onBufferOverflow = BufferOverflow.SUSPEND)
         videoAwaitingKeyframe = false
-        audioQueue = CoroutineChannel(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        audioQueue = CoroutineChannel(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         synchronized(udpQueueLock) { udpPending.clear() }
         udpSignal = CoroutineChannel(capacity = CoroutineChannel.CONFLATED)
 
@@ -294,11 +305,11 @@ object BridgeSessionManager {
         }
 
         audioSenderJob = scope.launch {
-            for (payload in audioQueue) {
+            for ((streamId, payload) in audioQueue) {
                 if (client !== active) break
                 val seq = audioSeq.getAndIncrement().toUInt()
                 try {
-                    active.sendRawTcpFrame(Channel.AUDIO, 2, seq, payload)
+                    active.sendRawTcpFrame(Channel.AUDIO, streamId, seq, payload)
                 } catch (err: Throwable) {
                     if (err is kotlinx.coroutines.CancellationException) throw err
                     handleRemoteDisconnect("Audio send failed: ${err.message}")
@@ -329,6 +340,10 @@ object BridgeSessionManager {
                     lastActivityMs = System.currentTimeMillis()
                     if (wireFrame.header.channel == Channel.VIDEO) {
                         desktopVideoListener?.invoke(wireFrame.payload)
+                        continue
+                    }
+                    if (wireFrame.header.channel == Channel.AUDIO) {
+                        handleIncomingPcAudio(wireFrame.payload)
                         continue
                     }
                     if (wireFrame.header.channel == Channel.DATA) {
@@ -620,9 +635,111 @@ object BridgeSessionManager {
         }
     }
 
+    fun requestPcAudioStream(enabled: Boolean) {
+        pcAudioEnabled = enabled
+        if (!enabled) {
+            releasePcAudioTrack()
+        }
+        val active = client ?: return
+        scope.launch {
+            runCatching {
+                if (enabled) {
+                    active.sendStartStream(
+                        kind = StreamKind.STREAM_KIND_SYSTEM_AUDIO,
+                        width = 0,
+                        height = 0,
+                        fps = 0,
+                        bitrateBps = 0,
+                        codec = "pcm16",
+                    )
+                } else {
+                    active.sendStopStream(StreamKind.STREAM_KIND_SYSTEM_AUDIO)
+                }
+            }.onFailure { err ->
+                CrashLogStore.recordError("PcAudio", "Audio stream request failed: ${err.message}", err)
+            }
+        }
+    }
+
+    private fun handleIncomingPcAudio(payload: ByteArray) {
+        if (!pcAudioEnabled) return
+        if (payload.size <= AudioFrameHeader.AUDIO_HEADER_LEN) return
+        val hdr = runCatching { AudioFrameHeader.decode(payload) }.getOrNull() ?: return
+        if (hdr.codec != AudioCodec.PCM16_LE) return
+        val sr = hdr.sampleRateHz.coerceIn(8_000, 96_000)
+        val ch = hdr.channels.coerceIn(1, 2)
+        val track = ensurePcAudioTrack(sr, ch) ?: return
+        val pcmLen = payload.size - AudioFrameHeader.AUDIO_HEADER_LEN
+        runCatching {
+            track.write(
+                payload,
+                AudioFrameHeader.AUDIO_HEADER_LEN,
+                pcmLen,
+                AudioTrack.WRITE_NON_BLOCKING,
+            )
+        }
+    }
+
+    private fun ensurePcAudioTrack(sampleRate: Int, channels: Int): AudioTrack? {
+        val existing = pcAudioTrack
+        if (existing != null && pcAudioRate == sampleRate && pcAudioChannels == channels) {
+            return existing
+        }
+        releasePcAudioTrack()
+        val chMask = if (channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+        val minBuf = AudioTrack.getMinBufferSize(
+            sampleRate,
+            chMask,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBuf <= 0) return null
+        val created = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build(),
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(chMask)
+                        .build(),
+                )
+                .setBufferSizeInBytes((minBuf * 3).coerceAtLeast(3840 * 4))
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+                .apply { play() }
+        }.onFailure { err ->
+            CrashLogStore.recordError("PcAudio", "AudioTrack init failed: ${err.message}", err)
+        }.getOrNull()
+        pcAudioTrack = created
+        pcAudioRate = sampleRate
+        pcAudioChannels = channels
+        return created
+    }
+
+    private fun releasePcAudioTrack() {
+        val old = pcAudioTrack
+        pcAudioTrack = null
+        pcAudioRate = 0
+        pcAudioChannels = 0
+        runCatching { old?.pause() }
+        runCatching { old?.flush() }
+        runCatching { old?.release() }
+    }
+
     private fun sendAudioFrame(payload: ByteArray) {
         if (client == null) return
-        audioQueue.trySend(payload)
+        audioQueue.trySend(2 to payload)
+    }
+
+    fun sendSystemAudioFrame(payload: ByteArray) {
+        if (client == null) return
+        audioQueue.trySend(3 to payload)
     }
 
     private fun enqueueUdp(channel: Channel, packet: InputPacket) {

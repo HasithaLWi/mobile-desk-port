@@ -9,14 +9,17 @@ use std::{
     },
 };
 
-use bridge_daemon::{BridgeDaemon, BridgeSnapshot, DaemonConfig, DesktopStreamControl};
+use bridge_daemon::{AudioSettings, BridgeDaemon, BridgeSnapshot, DaemonConfig, DesktopStreamControl};
 use bridge_mirror::{
     new_live_video_slot, viewport::native::ViewportController, KeymapProfile, LiveVideoSlot,
     ViewportConfig,
 };
 use bridge_protocol::{format_pairing_uri, pb::NotificationAction};
 use bridge_transport::adb::{check_adb_environment, AdbDevice, AdbEnvironmentStatus, AdbManager};
-use bridge_win_native::capture::{list_monitors as win_list_monitors, MonitorInfo};
+use bridge_win_native::{
+    audio_io::{list_output_devices as win_list_audio_devices, AudioOutputDeviceInfo},
+    capture::{list_monitors as win_list_monitors, MonitorInfo},
+};
 use qrcode::{render::svg, QrCode};
 use scrcpy_session::{ScrcpyController, ScrcpyStatus};
 use serde::{Deserialize, Serialize};
@@ -28,6 +31,14 @@ use tauri::{
 use tauri_plugin_autostart::ManagerExt;
 use tokio::sync::{watch, Mutex, RwLock};
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_volume() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopPrefs {
     pub close_to_tray: bool,
@@ -37,6 +48,14 @@ pub struct DesktopPrefs {
     pub start_with_windows: bool,
     pub inject_input: bool,
     pub sync_clipboard: bool,
+    #[serde(default = "default_true")]
+    pub play_phone_audio: bool,
+    #[serde(default = "default_volume")]
+    pub phone_audio_volume: f32,
+    #[serde(default)]
+    pub mic_output_device: Option<String>,
+    #[serde(default = "default_true")]
+    pub send_pc_audio: bool,
 }
 
 impl Default for DesktopPrefs {
@@ -49,7 +68,20 @@ impl Default for DesktopPrefs {
             start_with_windows: false,
             inject_input: true,
             sync_clipboard: true,
+            play_phone_audio: true,
+            phone_audio_volume: 1.0,
+            mic_output_device: None,
+            send_pc_audio: true,
         }
+    }
+}
+
+fn audio_settings_from_prefs(prefs: &DesktopPrefs) -> AudioSettings {
+    AudioSettings {
+        play_phone_audio: prefs.play_phone_audio,
+        phone_audio_volume: prefs.phone_audio_volume.clamp(0.0, 1.5),
+        mic_output_device: prefs.mic_output_device.clone(),
+        send_pc_audio: prefs.send_pc_audio,
     }
 }
 
@@ -107,6 +139,7 @@ async fn spawn_listener(
     inject_input: bool,
     sync_clipboard: bool,
     receive_dir: Option<String>,
+    audio_settings: AudioSettings,
 ) -> String {
     if session_running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -120,6 +153,7 @@ async fn spawn_listener(
     cfg.advertise_mdns = true;
     cfg.inject_input = inject_input;
     cfg.sync_clipboard = sync_clipboard;
+    cfg.audio_enabled = true;
     cfg.receive_dir = receive_dir
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
@@ -132,6 +166,7 @@ async fn spawn_listener(
         .map(|base| PathBuf::from(base).join("MobiDock").join("identity.key"));
 
     let daemon = Arc::new(BridgeDaemon::with_video_slot(cfg, video_slot));
+    daemon.set_audio_settings(audio_settings);
     *daemon_slot.write().await = daemon.clone();
     let (tx, rx) = watch::channel(false);
     *shutdown_slot.lock().await = Some(tx);
@@ -208,7 +243,14 @@ async fn set_desktop_prefs(
     if let Ok(mut guard) = state.prefs.lock() {
         *guard = saved.clone();
     }
+    let daemon = state.daemon.read().await.clone();
+    daemon.set_audio_settings(audio_settings_from_prefs(&saved));
     Ok(saved)
+}
+
+#[tauri::command]
+async fn list_audio_output_devices() -> Result<Vec<AudioOutputDeviceInfo>, String> {
+    Ok(win_list_audio_devices())
 }
 
 #[tauri::command]
@@ -250,11 +292,16 @@ async fn start_daemon_session(
     sync_clipboard: bool,
     receive_dir: Option<String>,
 ) -> Result<String, String> {
-    if let Ok(mut guard) = state.prefs.lock() {
-        guard.inject_input = inject_input;
-        guard.sync_clipboard = sync_clipboard;
-        save_prefs(&guard);
-    }
+    let audio_settings = state
+        .prefs
+        .lock()
+        .map(|mut guard| {
+            guard.inject_input = inject_input;
+            guard.sync_clipboard = sync_clipboard;
+            save_prefs(&guard);
+            audio_settings_from_prefs(&guard)
+        })
+        .unwrap_or_default();
     Ok(spawn_listener(
         state.daemon.clone(),
         state.video_slot.clone(),
@@ -263,6 +310,7 @@ async fn start_daemon_session(
         inject_input,
         sync_clipboard,
         receive_dir,
+        audio_settings,
     )
     .await)
 }
@@ -573,11 +621,11 @@ pub fn run() {
                                     let _ = tx.send(true);
                                 }
                             } else {
-                                let (inject, clip) = state
+                                let (inject, clip, audio_settings) = state
                                     .prefs
                                     .lock()
-                                    .map(|p| (p.inject_input, p.sync_clipboard))
-                                    .unwrap_or((true, true));
+                                    .map(|p| (p.inject_input, p.sync_clipboard, audio_settings_from_prefs(&p)))
+                                    .unwrap_or((true, true, AudioSettings::default()));
                                 let _ = spawn_listener(
                                     state.daemon.clone(),
                                     state.video_slot.clone(),
@@ -586,6 +634,7 @@ pub fn run() {
                                     inject,
                                     clip,
                                     None,
+                                    audio_settings,
                                 )
                                 .await;
                             }
@@ -651,6 +700,7 @@ pub fn run() {
                 let shutdown_slot = state.shutdown_tx.clone();
                 let inject = initial_prefs.inject_input;
                 let clip = initial_prefs.sync_clipboard;
+                let audio_settings = audio_settings_from_prefs(&initial_prefs);
                 tauri::async_runtime::spawn(async move {
                     let _ = spawn_listener(
                         daemon_slot,
@@ -660,6 +710,7 @@ pub fn run() {
                         inject,
                         clip,
                         None,
+                        audio_settings,
                     )
                     .await;
                 });
@@ -711,6 +762,7 @@ pub fn run() {
             request_biometric_approval,
             set_gyro_to_mouse,
             list_pc_monitors,
+            list_audio_output_devices,
             set_desktop_stream,
             send_file_to_phone,
             check_adb_status,

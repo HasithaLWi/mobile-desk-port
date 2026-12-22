@@ -10,6 +10,7 @@ serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+cpal = "0.18"
 windows-capture = "2.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
